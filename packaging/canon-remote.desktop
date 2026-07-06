@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Canon EOS Remote
+Comment=Contrôle à distance pour appareils Canon EOS via gphoto2
+Exec=canon-remote
+Icon=canon-remote
+Terminal=false
+Categories=Graphics;Photography;

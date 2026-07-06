@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <title>Canon EOS Remote</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">Canon EOS Remote</div>
+    <div class="status">
+      <span id="status-dot" class="dot dot-off"></span>
+      <span id="status-text" data-i18n="status_disconnected">Non connecté</span>
+    </div>
+    <div class="topbar-actions">
+      <select id="lang-select" class="lang-select" title="Language / Langue / Sprache / Язык">
+        <option value="fr">Français</option>
+        <option value="en">English</option>
+        <option value="de">Deutsch</option>
+        <option value="ru">Русский</option>
+      </select>
+      <button id="btn-connect" class="btn btn-primary" data-i18n="btn_connect">Connecter</button>
+      <button id="btn-disconnect" class="btn" disabled data-i18n="btn_disconnect">Déconnecter</button>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button class="tab-btn active" data-tab="liveview" data-i18n="tab_liveview">Live View</button>
+    <button class="tab-btn" data-tab="sequence" data-i18n="tab_sequence">Séquence</button>
+    <button class="tab-btn" data-tab="interval" data-i18n="tab_interval">Intervallomètre</button>
+  </nav>
+
+  <main class="content">
+    <!-- LIVE VIEW -->
+    <section id="tab-liveview" class="tab-panel active">
+      <div class="liveview-layout">
+        <div class="liveview-main">
+          <div class="liveview-area">
+            <img id="liveview-img" alt="Live view" />
+            <div id="liveview-placeholder" class="liveview-placeholder" data-i18n="liveview_placeholder">
+              Connectez l'appareil puis cliquez sur « Démarrer » pour afficher l'aperçu en direct.
+            </div>
+          </div>
+          <div class="controls-row">
+            <button id="btn-liveview-start" class="btn btn-primary" disabled data-i18n="btn_start">Démarrer</button>
+            <button id="btn-liveview-stop" class="btn" disabled data-i18n="btn_stop">Arrêter</button>
+            <button id="btn-liveview-shoot" class="btn btn-accent" disabled data-i18n="btn_shoot">Déclencher</button>
+            <span id="liveview-status" class="hint"></span>
+          </div>
+        </div>
+
+        <div class="liveview-sidebar">
+          <div class="card">
+            <h2 data-i18n="settings_title">Réglages caméra</h2>
+            <div class="form-grid form-grid-1col">
+              <label><span data-i18n="label_iso">ISO</span>
+                <select id="sel-iso" disabled></select>
+              </label>
+              <label><span data-i18n="label_shutterspeed">Vitesse</span>
+                <select id="sel-shutterspeed" disabled></select>
+              </label>
+              <label><span data-i18n="label_aperture">Ouverture</span>
+                <select id="sel-aperture" disabled></select>
+              </label>
+              <label id="manual-bulb-wrap" class="hidden"><span data-i18n="label_bulb_secs">Durée bulb (secondes)</span>
+                <input id="manual-bulb-secs" type="number" min="1" value="30" />
+              </label>
+            </div>
+            <button id="btn-refresh-config" class="btn" disabled data-i18n="btn_refresh_config">Actualiser les réglages</button>
+          </div>
+
+          <details class="card">
+            <summary data-i18n="advanced_title">Réglages avancés</summary>
+            <div id="advanced-settings-body" class="form-grid form-grid-1col advanced-settings-body">
+              <p class="hint" data-i18n="advanced_connect_hint">Connectez l'appareil pour afficher les réglages avancés disponibles.</p>
+            </div>
+          </details>
+
+          <div class="card">
+            <h2 data-i18n="manual_title">Capture manuelle</h2>
+            <label><span data-i18n="label_save_dir">Dossier de sauvegarde</span>
+              <div class="input-with-btn">
+                <input id="input-save-dir" type="text" placeholder="/home/.../Photos" />
+                <button id="btn-pick-save-dir" class="btn" data-i18n="btn_browse">Parcourir…</button>
+              </div>
+            </label>
+            <button id="btn-capture-single" class="btn btn-accent" disabled data-i18n="btn_capture_single">Capturer</button>
+            <ul id="manual-capture-log" class="capture-log"></ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SEQUENCE -->
+    <section id="tab-sequence" class="tab-panel">
+      <div class="card">
+        <h2 data-i18n="saved_sequences_title">Séquences enregistrées</h2>
+        <div class="form-row">
+          <label class="grow"><span data-i18n="label_load_sequence">Charger une séquence</span>
+            <select id="seq-saved-select">
+              <option value="" data-i18n="select_new_sequence">— nouvelle séquence —</option>
+            </select>
+          </label>
+          <button id="btn-seq-load" class="btn" data-i18n="btn_load">Charger</button>
+          <button id="btn-seq-delete" class="btn" data-i18n="btn_delete">Supprimer</button>
+        </div>
+        <div class="form-row">
+          <label class="grow"><span data-i18n="label_sequence_name">Nom de la séquence à enregistrer</span>
+            <input id="seq-name" type="text" data-i18n-placeholder="placeholder_sequence_name_example" placeholder="Ex: Portrait 3 expositions" />
+          </label>
+          <button id="btn-seq-save" class="btn btn-primary" data-i18n="btn_save_sequence">Enregistrer cette séquence</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2 data-i18n="sequence_title">Séquence de prises de vue</h2>
+        <p class="hint" data-i18n="sequence_hint">Définissez une liste de plans, chacun avec ses propres réglages. Un champ laissé sur « (inchangé) » conserve le réglage courant de l'appareil.</p>
+        <table class="shots-table">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th data-i18n="th_label">Étiquette</th>
+              <th data-i18n="label_iso">ISO</th>
+              <th data-i18n="label_shutterspeed">Vitesse</th>
+              <th data-i18n="label_aperture">Ouverture</th>
+              <th data-i18n="th_delay">Délai avant (ms)</th>
+              <th data-i18n="th_bulb">Bulb (s)</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody id="shots-tbody"></tbody>
+        </table>
+        <button id="btn-add-shot" class="btn" data-i18n="btn_add_shot">+ Ajouter un plan</button>
+
+        <div class="form-row">
+          <label class="grow"><span data-i18n="label_save_dir">Dossier de sauvegarde</span>
+            <div class="input-with-btn">
+              <input id="seq-save-dir" type="text" placeholder="/home/.../Photos/sequence" />
+              <button id="btn-pick-seq-dir" class="btn" data-i18n="btn_browse">Parcourir…</button>
+            </div>
+          </label>
+        </div>
+
+        <div class="controls-row">
+          <button id="btn-seq-start" class="btn btn-primary" disabled data-i18n="btn_start_sequence">Lancer la séquence</button>
+          <button id="btn-seq-stop" class="btn" disabled data-i18n="btn_stop">Arrêter</button>
+        </div>
+        <div id="seq-progress" class="progress-area"></div>
+      </div>
+    </section>
+
+    <!-- INTERVALOMETRE -->
+    <section id="tab-interval" class="tab-panel">
+      <div class="card">
+        <h2 data-i18n="interval_title">Intervallomètre / Timelapse</h2>
+        <div class="form-grid">
+          <label><span data-i18n="label_interval_secs">Intervalle (secondes)</span>
+            <input id="int-interval" type="number" min="1" value="5" />
+          </label>
+          <label><span data-i18n="label_stop_mode">Mode d'arrêt</span>
+            <select id="int-mode">
+              <option value="count" data-i18n="option_count">Nombre de prises</option>
+              <option value="duration" data-i18n="option_duration">Durée totale</option>
+              <option value="unbounded" data-i18n="option_unbounded">Illimité (arrêt manuel)</option>
+            </select>
+          </label>
+          <label id="int-count-wrap"><span data-i18n="label_shot_count">Nombre de prises</span>
+            <input id="int-count" type="number" min="1" value="20" />
+          </label>
+          <label id="int-duration-wrap" class="hidden"><span data-i18n="label_duration_minutes">Durée (minutes)</span>
+            <input id="int-duration" type="number" min="1" value="30" />
+          </label>
+        </div>
+        <div class="form-grid">
+          <label><span data-i18n="label_iso">ISO</span>
+            <select id="int-iso"></select>
+          </label>
+          <label><span data-i18n="label_shutterspeed">Vitesse</span>
+            <select id="int-shutterspeed"></select>
+          </label>
+          <label><span data-i18n="label_aperture">Ouverture</span>
+            <select id="int-aperture"></select>
+          </label>
+          <label id="int-bulb-wrap" class="hidden"><span data-i18n="label_bulb_secs">Durée bulb (secondes)</span>
+            <input id="int-bulb-secs" type="number" min="1" value="30" />
+          </label>
+        </div>
+        <div class="form-row">
+          <label class="grow"><span data-i18n="label_save_dir">Dossier de sauvegarde</span>
+            <div class="input-with-btn">
+              <input id="int-save-dir" type="text" placeholder="/home/.../Photos/timelapse" />
+              <button id="btn-pick-int-dir" class="btn" data-i18n="btn_browse">Parcourir…</button>
+            </div>
+          </label>
+        </div>
+        <div class="controls-row">
+          <button id="btn-int-start" class="btn btn-primary" disabled data-i18n="btn_start">Démarrer</button>
+          <button id="btn-int-stop" class="btn" disabled data-i18n="btn_stop">Arrêter</button>
+        </div>
+        <div id="int-progress" class="progress-area"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="statusbar">
+    <span id="global-message"></span>
+  </footer>
+
+  <script src="i18n.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

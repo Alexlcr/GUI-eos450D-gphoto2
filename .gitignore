@@ -1,0 +1,6 @@
+/src-tauri/target/
+/src-tauri/gen/
+/pkg/
+/*.pkg.tar.zst
+/*.pkg.tar.zst.sig
+.claude/

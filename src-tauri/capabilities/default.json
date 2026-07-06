@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Permissions minimales: commandes internes de l'application (toujours autorisées, hors ACL) et sélecteur de dossier natif pour choisir où enregistrer les photos.",
+  "windows": ["main"],
+  "permissions": ["core:default", "dialog:default"]
+}
