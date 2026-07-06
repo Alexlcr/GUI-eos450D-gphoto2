@@ -3,7 +3,7 @@ pkgver=0.1.0
 pkgrel=1
 pkgdesc="Interface graphique pour piloter un Canon EOS via gphoto2 (live view, séquences, intervallomètre)"
 arch=('x86_64')
-license=('custom')
+license=('MIT')
 depends=('webkit2gtk-4.1' 'gtk3' 'libgphoto2')
 makedepends=('rust' 'cargo')
 optdepends=('gphoto2: outils en ligne de commande gphoto2 pour le diagnostic')
@@ -23,4 +23,5 @@ package() {
   install -Dm755 "$startdir/src-tauri/target/release/canon-remote" "$pkgdir/usr/bin/canon-remote"
   install -Dm644 "$startdir/packaging/canon-remote.desktop" "$pkgdir/usr/share/applications/canon-remote.desktop"
   install -Dm644 "$startdir/src-tauri/icons/icon.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/canon-remote.png"
+  install -Dm644 "$startdir/LICENSE" "$pkgdir/usr/share/licenses/canon-remote/LICENSE"
 }

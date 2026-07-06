@@ -114,3 +114,8 @@ Expected checksum:
   to several edge cases that aren't fully solved. Treat bulb captures as
   best-effort for now; contributions welcome if you have a cleaner
   approach for this camera generation.
+
+## License
+
+[MIT](LICENSE) — do whatever you want with it; if it saves you an evening
+of fighting with camera tethering on Linux, it did its job.
