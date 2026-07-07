@@ -30,6 +30,7 @@ const langSelect = document.getElementById("lang-select");
 const inputSaveDir = document.getElementById("input-save-dir");
 const btnPickSaveDir = document.getElementById("btn-pick-save-dir");
 const btnCaptureSingle = document.getElementById("btn-capture-single");
+const btnBulbCancel = document.getElementById("btn-bulb-cancel");
 const manualCaptureLog = document.getElementById("manual-capture-log");
 
 const liveviewImg = document.getElementById("liveview-img");
@@ -335,6 +336,10 @@ async function doManualCapture() {
   }
   btnCaptureSingle.disabled = true;
   const bulbSecs = selShutter.value === "bulb" ? Number(manualBulbSecs.value) || 30 : null;
+  if (bulbSecs) {
+    btnBulbCancel.classList.remove("hidden");
+    setMessage(t("msg_bulb_running", { secs: bulbSecs }));
+  }
   try {
     const path = await invoke("capture_single", { saveDir, bulbSecs });
     const li = document.createElement("li");
@@ -348,9 +353,21 @@ async function doManualCapture() {
     manualCaptureLog.prepend(li);
     setMessage(t("msg_capture_failed", { error: e }), true);
   } finally {
+    btnBulbCancel.classList.add("hidden");
     btnCaptureSingle.disabled = !connected;
   }
 }
+
+// Écourte la pose bulb en cours: l'obturateur est refermé immédiatement et
+// l'image déjà exposée est téléchargée normalement.
+btnBulbCancel.addEventListener("click", () => {
+  btnBulbCancel.disabled = true;
+  invoke("stop_running")
+    .catch(() => {})
+    .finally(() => {
+      btnBulbCancel.disabled = false;
+    });
+});
 
 // --- Live view ---
 async function liveViewLoop() {

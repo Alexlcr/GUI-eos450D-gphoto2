@@ -97,6 +97,7 @@ enum CameraRequest {
     CaptureSingle {
         save_dir: String,
         bulb_secs: Option<u64>,
+        stop: Arc<AtomicBool>,
         reply: Reply<String>,
     },
     RunSequence {
@@ -186,10 +187,14 @@ impl CameraHandle {
     }
 
     pub async fn capture_single(&self, save_dir: String, bulb_secs: Option<u64>) -> Result<String, String> {
+        // Le drapeau d'arrêt permet d'interrompre une pose bulb manuelle
+        // (bouton « Terminer la pose ») sans attendre la fin du compte à rebours.
+        self.stop_flag.store(false, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.send(CameraRequest::CaptureSingle {
             save_dir,
             bulb_secs,
+            stop: self.stop_flag.clone(),
             reply: tx,
         })?;
         rx.await.map_err(reply_lost)?
@@ -266,9 +271,10 @@ fn camera_thread_main(rx: mpsc::Receiver<CameraRequest>) {
             CameraRequest::CaptureSingle {
                 save_dir,
                 bulb_secs,
+                stop,
                 reply,
             } => {
-                let _ = reply.send(state.capture_single(&save_dir, bulb_secs));
+                let _ = reply.send(state.capture_single(&save_dir, bulb_secs, &stop));
             }
             CameraRequest::RunSequence {
                 shots,
@@ -472,10 +478,11 @@ impl ActorState {
         save_dir: &str,
         file_stem: &str,
         bulb_secs: Option<u64>,
+        stop: &Arc<AtomicBool>,
     ) -> Result<String, String> {
         let camera = self.camera()?;
         if let Some(secs) = bulb_secs {
-            return self.capture_bulb_and_download(camera, save_dir, file_stem, secs);
+            return self.capture_bulb_and_download(camera, save_dir, file_stem, secs, stop);
         }
         self.drive_autofocus(camera);
         let camera_path = camera
@@ -527,6 +534,11 @@ impl ActorState {
     /// (poses bulb = expositions longues, typiquement en conditions de
     /// faible lumière où l'AF automatique est peu fiable).
     ///
+    /// Le drapeau `stop` écourte la pose: l'obturateur est refermé
+    /// immédiatement et l'image (exposée plus court que prévu) est tout de
+    /// même téléchargée — refermer proprement importe plus que respecter la
+    /// durée demandée.
+    ///
     /// Note: on évite volontairement `Camera::wait_event`, qui provoque un
     /// plantage natif (segfault) avec ce boîtier/cette version de
     /// libgphoto2 lorsqu'il est appelé pendant/après une pose bulb.
@@ -536,6 +548,7 @@ impl ActorState {
         save_dir: &str,
         file_stem: &str,
         bulb_secs: u64,
+        stop: &Arc<AtomicBool>,
     ) -> Result<String, String> {
         // Borne la durée: le sommeil de la pose n'est pas interruptible, une
         // valeur aberrante (faute de frappe, appel forgé) bloquerait le
@@ -570,11 +583,11 @@ impl ActorState {
                 .wait()
                 .map_err(|e| format!("Impossible d'ouvrir l'obturateur (bulb): {e}"))?;
 
-            // Sommeil simple, sans aucun appel caméra pendant la pose: c'est
-            // le seul point de ce flux qui reste silencieux longtemps, mais
-            // contrairement à wait_event, un thread::sleep ne peut pas
-            // planter.
-            thread::sleep(Duration::from_secs(bulb_secs));
+            // Sommeil sans aucun appel caméra pendant la pose: c'est le seul
+            // point de ce flux qui reste silencieux longtemps, mais
+            // contrairement à wait_event, dormir ne peut pas planter.
+            // Interruptible pour pouvoir écourter la pose à la demande.
+            sleep_interruptible(Duration::from_secs(bulb_secs), stop);
 
             let close = camera
                 .config_key::<ToggleWidget>("bulb")
@@ -627,10 +640,15 @@ impl ActorState {
         result
     }
 
-    fn capture_single(&self, save_dir: &str, bulb_secs: Option<u64>) -> Result<String, String> {
+    fn capture_single(
+        &self,
+        save_dir: &str,
+        bulb_secs: Option<u64>,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<String, String> {
         std::fs::create_dir_all(save_dir).map_err(|e| format!("Dossier invalide: {e}"))?;
         let stem = format!("capture_{}", timestamp());
-        self.capture_and_download(save_dir, &stem, bulb_secs)
+        self.capture_and_download(save_dir, &stem, bulb_secs, stop)
     }
 
     fn apply_shot_config(&self, camera: &Camera, shot: &ShotConfigLike) -> Result<(), String> {
@@ -685,7 +703,7 @@ impl ActorState {
                 }
             }
             let stem = format!("seq_{:03}_{}", index + 1, timestamp());
-            match self.capture_and_download(save_dir, &stem, shot.bulb_secs) {
+            match self.capture_and_download(save_dir, &stem, shot.bulb_secs, stop) {
                 Ok(path) => emit_progress(app, index + 1, total, &label, Some(path), false, None),
                 Err(e) => {
                     emit_progress(app, index, total, &label, None, false, Some(e.clone()));
@@ -735,7 +753,7 @@ impl ActorState {
                 }
             }
             let stem = format!("interval_{:04}_{}", taken + 1, timestamp());
-            match self.capture_and_download(&params.save_dir, &stem, params.bulb_secs) {
+            match self.capture_and_download(&params.save_dir, &stem, params.bulb_secs, stop) {
                 Ok(path) => {
                     taken += 1;
                     emit_progress(
