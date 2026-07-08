@@ -539,7 +539,29 @@ impl ActorState {
             }
             thread::sleep(Duration::from_secs(2));
         }
+        // Même une fois l'image téléchargée et la connexion rouverte, le
+        // boîtier peut rester occupé quelques secondes (traitement interne);
+        // le déclenchement suivant d'une séquence échouerait avec
+        // « Unspecified error ». On rend la main seulement quand il répond.
+        self.wait_camera_ready();
         result
+    }
+
+    /// Attend (au plus 20s) que le boîtier réponde à nouveau à une lecture
+    /// de réglage anodine. Sans appareil connecté, retourne immédiatement.
+    fn wait_camera_ready(&self) {
+        let Ok(camera) = self.camera() else { return };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if camera
+                .config_key::<RadioWidget>("shutterspeed")
+                .wait()
+                .is_ok()
+            {
+                return;
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
     }
 
     fn capture_single(
@@ -574,7 +596,15 @@ impl ActorState {
         stop: &Arc<AtomicBool>,
     ) -> Result<(), String> {
         std::fs::create_dir_all(save_dir).map_err(|e| format!("Dossier invalide: {e}"))?;
-        self.camera()?;
+        // Vitesse effective au fil des plans (un plan « (inchangé) » hérite
+        // de celle du plan précédent, ou du réglage courant du boîtier au
+        // départ): permet de refuser clairement un plan en bulb sans durée,
+        // qui partirait sinon dans la capture normale et échouerait avec un
+        // « Unspecified error » cryptique.
+        let mut effective_shutter = self
+            .read_config_choice(self.camera()?, "shutterspeed")
+            .map(|c| c.current)
+            .unwrap_or_default();
         let total = shots.len();
         for (index, shot) in shots.into_iter().enumerate() {
             if stop.load(Ordering::SeqCst) {
@@ -585,6 +615,17 @@ impl ActorState {
                 .label
                 .clone()
                 .unwrap_or_else(|| format!("Plan {}", index + 1));
+            if let Some(s) = &shot.shutterspeed {
+                effective_shutter = s.clone();
+            }
+            if effective_shutter == "bulb" && shot.bulb_secs.is_none() {
+                let e = format!(
+                    "Plan {}: vitesse « bulb » sans durée — renseignez la colonne Bulb (s) ou choisissez une autre vitesse",
+                    index + 1
+                );
+                emit_progress(app, index, total, &label, None, false, Some(e.clone()));
+                return Err(e);
+            }
             if let Err(e) = self.apply_shot_config(&ShotConfigLike {
                 iso: shot.iso.clone(),
                 shutterspeed: shot.shutterspeed.clone(),
@@ -626,6 +667,21 @@ impl ActorState {
             shutterspeed: params.shutterspeed.clone(),
             aperture: params.aperture.clone(),
         })?;
+        // Même garde-fou que pour les séquences: en vitesse bulb (choisie
+        // ici ou héritée du réglage courant du boîtier), une durée est
+        // indispensable.
+        if params.bulb_secs.is_none() {
+            let current = self
+                .read_config_choice(self.camera()?, "shutterspeed")
+                .map(|c| c.current)
+                .unwrap_or_default();
+            if current == "bulb" {
+                return Err(
+                    "Vitesse « bulb » sans durée — renseignez la durée bulb ou choisissez une autre vitesse"
+                        .to_string(),
+                );
+            }
+        }
 
         let start = Instant::now();
         let deadline = params.duration_secs.map(Duration::from_secs);
@@ -789,6 +845,7 @@ fn run_bulb_chain_once(
     if let Some(dir) = patched_camlibs_dir() {
         command.env("CAMLIBS", dir);
     }
+    let started = Instant::now();
     let mut child = command.spawn().map_err(|e| {
         format!("Impossible de lancer gphoto2 (le paquet gphoto2 est-il installé ?): {e}")
     })?;
@@ -811,11 +868,28 @@ fn run_bulb_chain_once(
         if stop.load(Ordering::SeqCst) {
             let _ = child.kill();
             let _ = child.wait();
-            force_close_shutter();
-            return Err(
-                "Pose bulb annulée (l'obturateur est refermé, l'image en cours n'est pas conservée)"
-                    .to_string(),
+            // Referme l'obturateur et télécharge l'image écourtée dans la
+            // même session de secours. Indispensable au-delà du confort:
+            // une image RAM que personne ne vient chercher verrouille le
+            // boîtier (état « enregistrement ») jusqu'à un redémarrage
+            // physique — le pilote patché rend ce drainage d'événements
+            // sûr depuis une session neuve.
+            let elapsed = started.elapsed().as_secs();
+            let _ = run_gphoto2(
+                &[
+                    "--set-config",
+                    "bulb=0",
+                    "--wait-event-and-download",
+                    "FILEADDED",
+                    "--filename",
+                    &filename,
+                    "--force-overwrite",
+                ],
+                Duration::from_secs(elapsed + 90),
             );
+            return find_downloaded_file(save_dir, file_stem).ok_or_else(|| {
+                "Pose bulb annulée (image écourtée non récupérée)".to_string()
+            });
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -846,34 +920,49 @@ fn run_bulb_chain_once(
     }
 }
 
-/// Referme l'obturateur via une session gphoto2 limitée à un unique
-/// `set-config` — pas de drainage d'événements, donc pas exposée au
-/// plantage natif de libgphoto2. Meilleur effort: ne jamais laisser
-/// l'obturateur ouvert après une annulation ou un blocage.
+/// Referme l'obturateur, en meilleur effort: ne jamais laisser l'obturateur
+/// ouvert après un blocage.
 fn force_close_shutter() {
+    let _ = run_gphoto2(&["--set-config", "bulb=0"], Duration::from_secs(20));
+}
+
+/// Lance `gphoto2` (avec le pilote patché si disponible), silencieusement,
+/// et attend sa fin — tué au-delà de `timeout` pour ne jamais bloquer le
+/// thread caméra.
+fn run_gphoto2(args: &[&str], timeout: Duration) -> Result<(), String> {
     use std::process::{Command, Stdio};
     let mut command = Command::new("gphoto2");
-    command
-        .args(["--set-config", "bulb=0"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    command.args(args).stdout(Stdio::null()).stderr(Stdio::null());
     if let Some(dir) = patched_camlibs_dir() {
         command.env("CAMLIBS", dir);
     }
-    let mut child = match command.spawn() {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < deadline {
+    let mut child = command.spawn().map_err(|e| {
+        format!("Impossible de lancer gphoto2 (le paquet gphoto2 est-il installé ?): {e}")
+    })?;
+    let deadline = Instant::now() + timeout;
+    loop {
         match child.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) => thread::sleep(Duration::from_millis(200)),
-            Err(_) => break,
+            Ok(Some(status)) => {
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!("gphoto2 a échoué ({status})"))
+                };
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Suivi du sous-processus gphoto2 impossible: {e}"));
+            }
         }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("gphoto2 n'a pas répondu (délai dépassé)".to_string());
+        }
+        thread::sleep(Duration::from_millis(200));
     }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 /// Retrouve le fichier téléchargé par gphoto2 (`file_stem`.<extension>).
