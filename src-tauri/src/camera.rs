@@ -126,6 +126,14 @@ pub struct CameraHandle {
 
 impl CameraHandle {
     pub fn new() -> Self {
+        // Doit précéder la création du contexte gphoto2 dans le thread
+        // caméra: c'est CAMLIBS, lu à l'initialisation de libgphoto2, qui
+        // fait charger le pilote ptp2 patché.
+        if std::env::var_os("CAMLIBS").is_none() {
+            if let Some(dir) = patched_camlibs_dir() {
+                std::env::set_var("CAMLIBS", dir);
+            }
+        }
         let (tx, rx) = mpsc::channel::<CameraRequest>();
         thread::spawn(move || camera_thread_main(rx));
         CameraHandle {
@@ -317,7 +325,28 @@ impl ActorState {
             .ok_or_else(|| "Aucun appareil connecté".to_string())
     }
 
+    /// Connexion auto-réparante: le 450D se fige parfois au niveau PTP
+    /// (fermetures de session rapprochées, veille automatique en pleine
+    /// session) — l'énumération USB le voit, mais le premier échange PTP
+    /// part en timeout. Dans ce cas, une réinitialisation USB (équivalent
+    /// logiciel d'un débranchement/rebranchement) le réveille sans
+    /// intervention physique, et on retente une fois.
     fn connect(&mut self) -> Result<CameraInfo, String> {
+        match self.try_connect() {
+            Ok(info) => Ok(info),
+            Err(first_err) => {
+                self.camera = None;
+                if !usb_reset_canon() {
+                    return Err(first_err);
+                }
+                thread::sleep(Duration::from_secs(5));
+                self.try_connect()
+                    .map_err(|e| format!("{e} (même après réinitialisation USB du boîtier)"))
+            }
+        }
+    }
+
+    fn try_connect(&mut self) -> Result<CameraInfo, String> {
         let mut cameras = self
             .context
             .list_cameras()
@@ -331,6 +360,10 @@ impl ActorState {
             .get_camera(&descriptor)
             .wait()
             .map_err(|e| format!("Connexion impossible: {e}"))?;
+        // Sonde de santé: l'objet Camera peut se créer alors que le boîtier
+        // est figé — seule une vraie lecture de réglage le prouve réactif.
+        self.read_config_choice(&camera, "shutterspeed")
+            .map_err(|e| format!("L'appareil ne répond pas: {e}"))?;
         let info = CameraInfo {
             model: descriptor.model.clone(),
             port: descriptor.port.clone(),
@@ -474,7 +507,7 @@ impl ActorState {
     /// manuelle de l'obturateur pendant la durée indiquée) plutôt qu'une
     /// capture normale.
     fn capture_and_download(
-        &mut self,
+        &self,
         save_dir: &str,
         file_stem: &str,
         bulb_secs: Option<u64>,
@@ -492,26 +525,51 @@ impl ActorState {
         self.download_camera_path(camera, &camera_path, save_dir, file_stem)
     }
 
-    /// Pose bulb: entièrement déléguée au processus `gphoto2` externe, avec
-    /// capture en RAM interne — l'image arrive directement sur l'ordinateur
-    /// et le boîtier peut fonctionner sans carte. L'autofocus n'est pas
-    /// déclenché (poses bulb = expositions longues, typiquement en faible
-    /// lumière où l'AF automatique est peu fiable).
+    /// Force la cible de capture « Internal RAM »: l'image ne touche jamais
+    /// la carte (le boîtier fonctionne même sans carte — utile ici, le 450D
+    /// refuse les cartes SDXC) et arrive sur l'ordinateur via l'événement
+    /// PTP FILE_ADDED.
+    fn ensure_capture_target_ram(&self, camera: &Camera) -> Result<(), String> {
+        let widget = match camera.config_key::<RadioWidget>("capturetarget").wait() {
+            Ok(w) => w,
+            Err(_) => return Ok(()),
+        };
+        if widget.choice().to_lowercase().contains("ram") {
+            return Ok(());
+        }
+        let ram_choice = widget
+            .choices_iter()
+            .find(|c| c.to_lowercase().contains("ram"))
+            .ok_or_else(|| {
+                "Aucune cible « RAM interne » disponible pour la capture bulb".to_string()
+            })?;
+        widget
+            .set_choice(&ram_choice)
+            .and_then(|_| camera.set_config(&widget).wait().map_err(Into::into))
+            .map_err(|e| format!("Impossible de cibler la RAM interne (capturetarget): {e}"))?;
+        Ok(())
+    }
+
+    /// Pose bulb, entièrement dans la session gphoto2 interne (une seule
+    /// session PTP du début à la fin — le boîtier de 2008 tolère très mal
+    /// les ouvertures/fermetures de session autour d'une exposition):
+    /// cible RAM interne, ouverture de l'obturateur, drainage des événements
+    /// pendant la durée demandée, fermeture, puis téléchargement dès
+    /// l'événement FILE_ADDED. L'autofocus n'est pas déclenché (poses bulb =
+    /// expositions longues, typiquement en faible lumière où l'AF
+    /// automatique est peu fiable).
     ///
     /// Le drapeau `stop` écourte la pose: l'obturateur est refermé
-    /// immédiatement et l'image (exposée plus court que prévu) est tout de
-    /// même téléchargée — refermer proprement importe plus que respecter la
-    /// durée demandée.
+    /// immédiatement et l'image, exposée plus court que prévu, est
+    /// téléchargée normalement — la session survit à l'annulation.
     ///
-    /// Impossible de faire ça en interne: récupérer l'image en RAM exige
-    /// gp_camera_wait_for_event, dont le traitement des changements de
-    /// propriété plante en natif avec ce boîtier
-    /// (_get_Canon_EOS_ImageFormat déréférence un descripteur incomplet —
-    /// libgphoto2 2.5.34, camlibs/ptp2/config.c:2916). Le sous-processus
-    /// isole ce risque: s'il plante, l'application récupère une erreur au
-    /// lieu d'être emportée.
+    /// wait_event exige le pilote ptp2 patché (chargé via CAMLIBS, cf.
+    /// packaging/libgphoto2-*.patch): la version 2.5.34 d'origine plante en
+    /// natif dans le traitement des changements de propriété
+    /// (_get_Canon_EOS_ImageFormat lit une structure non initialisée,
+    /// camlibs/ptp2/config.c:2916).
     fn capture_bulb_and_download(
-        &mut self,
+        &self,
         save_dir: &str,
         file_stem: &str,
         bulb_secs: u64,
@@ -526,25 +584,73 @@ impl ActorState {
                 "Durée bulb invalide: {bulb_secs}s (doit être entre 1 et {MAX_BULB_SECS}s)"
             ));
         }
-        self.camera()?;
-        // Libère l'USB pour le sous-processus, puis rouvre la connexion pour
-        // la suite (séquences, intervallomètre, réglages). Le boîtier peut
-        // refuser l'USB juste après la pose (réduction de bruit): quelques
-        // tentatives espacées.
-        self.camera = None;
-        let result = run_bulb_subprocess(save_dir, file_stem, bulb_secs, stop);
-        for _ in 0..3 {
-            if self.connect().is_ok() {
-                break;
-            }
-            thread::sleep(Duration::from_secs(2));
+        let camera = self.camera()?;
+        self.ensure_capture_target_ram(camera)?;
+
+        let bulb = camera
+            .config_key::<ToggleWidget>("bulb")
+            .wait()
+            .map_err(|e| format!("Mode bulb indisponible sur cet appareil: {e}"))?;
+        bulb.set_toggled(true);
+        camera
+            .set_config(&bulb)
+            .wait()
+            .map_err(|e| format!("Impossible d'ouvrir l'obturateur (bulb): {e}"))?;
+
+        // Pendant la pose, on draine les événements (le boîtier en émet en
+        // continu, p.ex. BulbExposureTime chaque seconde): wait_event sert
+        // de sommeil, par tranches courtes pour vérifier le drapeau
+        // d'annulation. Les erreurs sont tolérées, refermer l'obturateur à
+        // l'heure prime.
+        let exposure_end = Instant::now() + Duration::from_secs(bulb_secs);
+        while Instant::now() < exposure_end && !stop.load(Ordering::SeqCst) {
+            let remaining = exposure_end - Instant::now();
+            let slice = remaining.min(Duration::from_millis(500));
+            let _ = camera.wait_event(slice).wait();
         }
-        // Même une fois l'image téléchargée et la connexion rouverte, le
-        // boîtier peut rester occupé quelques secondes (traitement interne);
-        // le déclenchement suivant d'une séquence échouerait avec
-        // « Unspecified error ». On rend la main seulement quand il répond.
-        self.wait_camera_ready();
-        result
+
+        let bulb = camera
+            .config_key::<ToggleWidget>("bulb")
+            .wait()
+            .map_err(|e| format!("Impossible de refermer l'obturateur (bulb): {e}"))?;
+        bulb.set_toggled(false);
+        camera
+            .set_config(&bulb)
+            .wait()
+            .map_err(|e| format!("Impossible de refermer l'obturateur (bulb): {e}"))?;
+
+        // Draine jusqu'à FILE_ADDED, qui donne le chemin de l'image en RAM.
+        // La marge au-delà de la durée de pose couvre la réduction de bruit
+        // « pose longue » de Canon, qui traite l'image après la fermeture de
+        // l'obturateur pendant une durée pouvant approcher celle de la pose.
+        let deadline = Instant::now() + Duration::from_secs(bulb_secs + 60);
+        let mut last_err = String::new();
+        while Instant::now() < deadline {
+            match camera.wait_event(Duration::from_secs(2)).wait() {
+                Ok(gphoto2::camera::CameraEvent::NewFile(path)) => {
+                    let result = self.download_camera_path(camera, &path, save_dir, file_stem);
+                    // Le boîtier reste occupé quelques secondes après une
+                    // pose (traitement interne); sans cette attente, le
+                    // déclenchement suivant d'une séquence échouerait avec
+                    // « Unspecified error ».
+                    self.wait_camera_ready();
+                    return result;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    last_err = e.to_string();
+                    thread::sleep(Duration::from_millis(300));
+                }
+            }
+        }
+        let detail = if last_err.is_empty() {
+            String::new()
+        } else {
+            format!(" (dernière erreur: {last_err})")
+        };
+        Err(format!(
+            "Aucun fichier détecté après l'exposition bulb (délai dépassé){detail}"
+        ))
     }
 
     /// Attend (au plus 20s) que le boîtier réponde à nouveau à une lecture
@@ -565,7 +671,7 @@ impl ActorState {
     }
 
     fn capture_single(
-        &mut self,
+        &self,
         save_dir: &str,
         bulb_secs: Option<u64>,
         stop: &Arc<AtomicBool>,
@@ -589,7 +695,7 @@ impl ActorState {
     }
 
     fn run_sequence(
-        &mut self,
+        &self,
         shots: Vec<ShotConfig>,
         save_dir: &str,
         app: &AppHandle,
@@ -655,7 +761,7 @@ impl ActorState {
     }
 
     fn run_intervalometer(
-        &mut self,
+        &self,
         params: &IntervalometerParams,
         app: &AppHandle,
         stop: &Arc<AtomicBool>,
@@ -768,211 +874,53 @@ pub fn patched_camlibs_dir() -> Option<String> {
     None
 }
 
-/// Exécute une pose bulb complète dans un unique processus `gphoto2`:
-/// cible RAM interne, ouverture, attente de la durée demandée (gphoto2
-/// draine les événements pendant ce temps), fermeture, téléchargement dès
-/// l'événement FILEADDED.
-///
-/// Tout doit rester dans une seule session gphoto2: refermer l'obturateur
-/// depuis une session fraîchement ouverte pendant une exposition déclenche
-/// le plantage natif de libgphoto2 (vérifié), et l'image en RAM d'une
-/// session morte n'est pas ré-annoncée à la suivante. Conséquence assumée:
-/// annuler la pose tue le processus et referme l'obturateur, mais l'image
-/// en cours est perdue.
-fn run_bulb_subprocess(
-    save_dir: &str,
-    file_stem: &str,
-    bulb_secs: u64,
-    stop: &Arc<AtomicBool>,
-) -> Result<String, String> {
-    // Deux tentatives: le boîtier répond « PTP Device Busy » s'il traite
-    // encore la pose précédente (notamment juste après une annulation), et
-    // gphoto2 échoue alors avant même d'ouvrir l'obturateur. Quelques
-    // secondes suffisent en général à le libérer.
-    let mut last_err = String::new();
-    for attempt in 0..2 {
-        if attempt > 0 {
-            thread::sleep(Duration::from_secs(4));
-        }
-        match run_bulb_chain_once(save_dir, file_stem, bulb_secs, stop) {
-            Ok(path) => return Ok(path),
-            Err(e) => {
-                // Une annulation n'est pas un échec à rattraper.
-                if stop.load(Ordering::SeqCst) {
-                    return Err(e);
-                }
-                last_err = e;
-            }
-        }
-    }
-    Err(last_err)
-}
-
-fn run_bulb_chain_once(
-    save_dir: &str,
-    file_stem: &str,
-    bulb_secs: u64,
-    stop: &Arc<AtomicBool>,
-) -> Result<String, String> {
-    use std::process::{Command, Stdio};
-
-    // %C = extension d'origine (cr2/jpg selon le format du boîtier), d'où le
-    // balayage du dossier après coup pour retrouver le nom final.
-    let filename = Path::new(save_dir)
-        .join(format!("{file_stem}.%C"))
-        .to_string_lossy()
-        .to_string();
-
-    let mut command = Command::new("gphoto2");
-    command
-        .args([
-            "--set-config",
-            "capturetarget=Internal RAM",
-            "--set-config",
-            "bulb=1",
-            "--wait-event",
-            &format!("{bulb_secs}s"),
-            "--set-config",
-            "bulb=0",
-            "--wait-event-and-download",
-            "FILEADDED",
-            "--filename",
-            &filename,
-            "--force-overwrite",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if let Some(dir) = patched_camlibs_dir() {
-        command.env("CAMLIBS", dir);
-    }
-    let started = Instant::now();
-    let mut child = command.spawn().map_err(|e| {
-        format!("Impossible de lancer gphoto2 (le paquet gphoto2 est-il installé ?): {e}")
-    })?;
-
-    // La marge au-delà de la durée de pose couvre la réduction de bruit
-    // « pose longue » de Canon (durée ~ celle de la pose) et le
-    // téléchargement.
-    let deadline = Instant::now() + Duration::from_secs(bulb_secs * 2 + 90);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                force_close_shutter();
-                return Err(format!("Suivi du sous-processus gphoto2 impossible: {e}"));
-            }
-        }
-        if stop.load(Ordering::SeqCst) {
-            let _ = child.kill();
-            let _ = child.wait();
-            // Referme l'obturateur et télécharge l'image écourtée dans la
-            // même session de secours. Indispensable au-delà du confort:
-            // une image RAM que personne ne vient chercher verrouille le
-            // boîtier (état « enregistrement ») jusqu'à un redémarrage
-            // physique — le pilote patché rend ce drainage d'événements
-            // sûr depuis une session neuve.
-            let elapsed = started.elapsed().as_secs();
-            let _ = run_gphoto2(
-                &[
-                    "--set-config",
-                    "bulb=0",
-                    "--wait-event-and-download",
-                    "FILEADDED",
-                    "--filename",
-                    &filename,
-                    "--force-overwrite",
-                ],
-                Duration::from_secs(elapsed + 90),
-            );
-            return find_downloaded_file(save_dir, file_stem).ok_or_else(|| {
-                "Pose bulb annulée (image écourtée non récupérée)".to_string()
-            });
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            force_close_shutter();
-            // Le téléchargement a pu aboutir avant le blocage.
-            return find_downloaded_file(save_dir, file_stem).ok_or_else(|| {
-                "La pose bulb n'a pas abouti (délai dépassé)".to_string()
-            });
-        }
-        thread::sleep(Duration::from_millis(200));
+/// Réinitialisation USB du boîtier Canon (équivalent logiciel d'un
+/// débranchement/rebranchement): localise le périphérique Canon
+/// (idVendor 04a9) dans sysfs et envoie l'ioctl USBDEVFS_RESET sur son
+/// nœud /dev/bus/usb. Spécifique Linux, comme le reste du projet.
+fn usb_reset_canon() -> bool {
+    const USBDEVFS_RESET: libc::c_ulong = 0x5514;
+    let Ok(entries) = std::fs::read_dir("/sys/bus/usb/devices") else {
+        return false;
     };
-
-    match find_downloaded_file(save_dir, file_stem) {
-        Some(path) => Ok(path),
-        None => {
-            // gphoto2 a pu mourir en cours de pose, obturateur ouvert.
-            force_close_shutter();
-            Err(match status.code() {
-                Some(0) => "gphoto2 a terminé sans produire de fichier".to_string(),
-                Some(code) => format!("gphoto2 a échoué (code {code})"),
-                // Typiquement le plantage natif de libgphoto2 dans le
-                // traitement des événements (cf. commentaire de
-                // capture_bulb_and_download).
-                None => "gphoto2 s'est arrêté brutalement (signal)".to_string(),
-            })
+    for entry in entries.flatten() {
+        let dev_path = entry.path();
+        let vendor = match std::fs::read_to_string(dev_path.join("idVendor")) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if vendor.trim() != "04a9" {
+            continue;
         }
-    }
-}
-
-/// Referme l'obturateur, en meilleur effort: ne jamais laisser l'obturateur
-/// ouvert après un blocage.
-fn force_close_shutter() {
-    let _ = run_gphoto2(&["--set-config", "bulb=0"], Duration::from_secs(20));
-}
-
-/// Lance `gphoto2` (avec le pilote patché si disponible), silencieusement,
-/// et attend sa fin — tué au-delà de `timeout` pour ne jamais bloquer le
-/// thread caméra.
-fn run_gphoto2(args: &[&str], timeout: Duration) -> Result<(), String> {
-    use std::process::{Command, Stdio};
-    let mut command = Command::new("gphoto2");
-    command.args(args).stdout(Stdio::null()).stderr(Stdio::null());
-    if let Some(dir) = patched_camlibs_dir() {
-        command.env("CAMLIBS", dir);
-    }
-    let mut child = command.spawn().map_err(|e| {
-        format!("Impossible de lancer gphoto2 (le paquet gphoto2 est-il installé ?): {e}")
-    })?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                return if status.success() {
-                    Ok(())
-                } else {
-                    Err(format!("gphoto2 a échoué ({status})"))
-                };
+        let bus: u32 = match std::fs::read_to_string(dev_path.join("busnum"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+        {
+            Some(n) => n,
+            None => continue,
+        };
+        let dev: u32 = match std::fs::read_to_string(dev_path.join("devnum"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+        {
+            Some(n) => n,
+            None => continue,
+        };
+        let node = match std::ffi::CString::new(format!("/dev/bus/usb/{bus:03}/{dev:03}")) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        unsafe {
+            let fd = libc::open(node.as_ptr(), libc::O_WRONLY);
+            if fd < 0 {
+                return false;
             }
-            Ok(None) => {}
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("Suivi du sous-processus gphoto2 impossible: {e}"));
-            }
+            let ok = libc::ioctl(fd, USBDEVFS_RESET, 0) == 0;
+            libc::close(fd);
+            return ok;
         }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("gphoto2 n'a pas répondu (délai dépassé)".to_string());
-        }
-        thread::sleep(Duration::from_millis(200));
     }
-}
-
-/// Retrouve le fichier téléchargé par gphoto2 (`file_stem`.<extension>).
-fn find_downloaded_file(save_dir: &str, file_stem: &str) -> Option<String> {
-    let prefix = format!("{file_stem}.");
-    std::fs::read_dir(save_dir)
-        .ok()?
-        .flatten()
-        .find(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
-        .map(|entry| entry.path().to_string_lossy().to_string())
+    false
 }
 
 fn sleep_interruptible(total: Duration, stop: &Arc<AtomicBool>) {
