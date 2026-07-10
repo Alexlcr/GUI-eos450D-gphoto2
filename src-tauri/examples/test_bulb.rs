@@ -1,6 +1,6 @@
 // Test manuel de la pose bulb sans passer par l'interface Tauri complète:
-// capture en RAM interne via le sous-processus gphoto2, image téléchargée
-// directement sur l'ordinateur.
+// capture en RAM interne dans la session gphoto2 interne (événements PTP),
+// image téléchargée directement sur l'ordinateur.
 // Usage: cargo run --example test_bulb -- <dossier> <secondes> [annuler_après_secondes]
 #[path = "../src/camera.rs"]
 mod camera;

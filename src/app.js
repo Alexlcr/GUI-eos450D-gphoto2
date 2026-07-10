@@ -426,16 +426,10 @@ btnLiveShoot.addEventListener("click", async () => {
 function buildSelectEl(field, currentValue, choice) {
   const select = document.createElement("select");
   select.dataset.field = field;
-  if (choice) {
-    for (const c of choice.choices) {
-      const opt = document.createElement("option");
-      opt.value = c;
-      opt.textContent = c;
-      if (c === currentValue) opt.selected = true;
-      select.appendChild(opt);
-    }
+  fillSelect(select, choice, false);
+  if (choice && currentValue && choice.choices.includes(currentValue)) {
+    select.value = currentValue;
   }
-  select.disabled = !choice;
   return select;
 }
 

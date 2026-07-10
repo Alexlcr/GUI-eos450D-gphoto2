@@ -29,8 +29,8 @@ The interface is available in **French, English, German, and Russian**
 - Intervalometer / timelapse (shot count or total duration), resilient to a
   single failed capture (logs the error and keeps going instead of aborting
   the whole run)
-- Bulb exposure support with a configurable duration timer (**experimental**
-  — see Known limitations below)
+- Bulb exposure support with a configurable duration timer, cancellable
+  mid-exposure (the shortened image is kept) — see the Bulb mode notes below
 - Persistent configuration (save folders, saved sequences)
 
 ## Tech stack
@@ -101,19 +101,47 @@ Expected checksum:
 - Live view autofocus on the 450D is limited by the hardware itself (first
   Canon body with live view, very slow contrast-detect AF) — independent of
   this software.
-- The camera needs a memory card inserted to be able to release the
-  shutter at all, even in "Internal RAM" capture-target mode (a Canon
-  firmware limitation, not a software one).
-- **Bulb mode is experimental and not fully reliable yet.** It doesn't use
-  gphoto2's event system (`wait_event` caused native crashes with this
-  body/libgphoto2 version during testing); instead it detects the
-  resulting file by diffing directory listings before/after the exposure.
-  This has proven fragile in practice — long-exposure noise reduction
-  timing, Canon's folder rollover at 9999 shots, and how "Internal RAM"
-  vs "Memory card" capture targets are actually written to storage add up
-  to several edge cases that aren't fully solved. Treat bulb captures as
-  best-effort for now; contributions welcome if you have a cleaner
-  approach for this camera generation.
+- Normal (non-bulb) captures need a memory card inserted to release the
+  shutter, even in "Internal RAM" capture-target mode (a Canon firmware
+  limitation, not a software one). Bulb captures are the exception: they
+  work without any card (see below).
+
+## Bulb mode notes
+
+Bulb went through a full debugging campaign on real hardware and is now
+reliable. What was fixed and how it works:
+
+- **Put the lens in MF (manual focus), or focus first.** The PTP bulb
+  command is a full shutter press: like the physical button, the camera
+  silently refuses to fire while autofocus hasn't confirmed focus. This
+  was the root cause of nearly every "bulb randomly doesn't start"
+  symptom during testing (an AF lens pointed at a low-contrast scene).
+  The app now detects the refusal within seconds via the camera's
+  exposure-progress events and reports this exact cause, instead of
+  timing out cryptically.
+- **Images go straight to the computer.** Bulb captures target the
+  camera's internal RAM (no memory card needed — useful here, since the
+  450D rejects SDXC cards entirely) and are downloaded through gphoto2's
+  event system within a single PTP session. The previous
+  directory-diffing implementation is gone.
+- **A patched libgphoto2 camera driver is bundled** (`src-tauri/camlibs/
+  ptp2.so`, loaded via the `CAMLIBS` environment variable — the system
+  install is untouched). Stock libgphoto2 2.5.34 has an uninitialized
+  read in `duplicate_DevicePropDesc` that crashes event polling on this
+  body (the reason bulb previously avoided `wait_event`). The one-line
+  fix and a reproducible build script live in `packaging/`.
+- **Cancelling a pose closes the shutter immediately and still downloads
+  the shortened image.** Shutter close is retried on transient PTP
+  errors so the shutter is never left open, and the file-wait timeout is
+  based on the actual (possibly shortened) exposure time.
+- **Connection is self-healing.** If the camera enumerates on USB but no
+  longer answers PTP (auto power-off mid-session, rapid reconnects), the
+  app performs a targeted USB reset (Canon still-imaging devices only)
+  and retries automatically.
+- **Sequences resync between shots.** After each bulb exposure the app
+  waits until the body answers again before triggering the next shot
+  (the camera stays busy for a few seconds after long exposures), which
+  fixed sequences aborting with "Unspecified error".
 
 ## License
 

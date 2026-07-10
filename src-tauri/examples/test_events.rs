@@ -1,6 +1,9 @@
 // Diagnostic bas niveau: exécute la séquence bulb en session interne et
 // affiche chaque événement PTP reçu, pour voir si FILE_ADDED parvient à la
 // crate. Usage: cargo run --example test_events -- [secondes]
+#[path = "../src/camera.rs"]
+mod camera;
+
 use gphoto2::widget::{RadioWidget, ToggleWidget};
 use gphoto2::Context;
 use std::time::{Duration, Instant};
@@ -14,10 +17,11 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(4);
 
+    // Même résolution du pilote patché que l'application.
     if std::env::var_os("CAMLIBS").is_none() {
-        if let Ok(abs) = std::fs::canonicalize("camlibs") {
-            std::env::set_var("CAMLIBS", &abs);
-            println!("CAMLIBS = {}", abs.display());
+        if let Some(dir) = camera::patched_camlibs_dir() {
+            std::env::set_var("CAMLIBS", &dir);
+            println!("CAMLIBS = {dir}");
         }
     }
 
