@@ -14,6 +14,17 @@ use tokio::sync::oneshot;
 
 const CONFIG_KEYS: [&str; 3] = ["iso", "shutterspeed", "aperture"];
 
+/// Erreur sentinelle: le boîtier a accepté BulbStart sans réellement ouvrir
+/// l'obturateur (aucun écho d'exposition). Cause de loin la plus fréquente:
+/// l'autofocus — BulbStart équivaut à un appui complet sur le déclencheur,
+/// que le reflex refuse tant que la mise au point n'est pas confirmée
+/// (objectif en AF visant une scène sans contraste, cas typique des poses
+/// longues). Sert aussi de signal interne pour relancer la pose dans une
+/// session neuve avant d'abandonner.
+const BULB_NOT_STARTED: &str = "Le boîtier n'a pas déclenché la pose bulb. Cause la plus fréquente: \
+     l'autofocus ne confirme pas la mise au point — passez l'objectif en MF \
+     (mise au point manuelle), ou faites d'abord le point sur un sujet contrasté.";
+
 /// Réglages additionnels affichés dans la section "Avancé". Ils ne sont
 /// exposés que s'ils existent réellement sur le boîtier connecté: certains
 /// dépendent du modèle ou du micrologiciel.
@@ -97,6 +108,7 @@ enum CameraRequest {
     CaptureSingle {
         save_dir: String,
         bulb_secs: Option<u64>,
+        stop: Arc<AtomicBool>,
         reply: Reply<String>,
     },
     RunSequence {
@@ -125,6 +137,14 @@ pub struct CameraHandle {
 
 impl CameraHandle {
     pub fn new() -> Self {
+        // Doit précéder la création du contexte gphoto2 dans le thread
+        // caméra: c'est CAMLIBS, lu à l'initialisation de libgphoto2, qui
+        // fait charger le pilote ptp2 patché.
+        if std::env::var_os("CAMLIBS").is_none() {
+            if let Some(dir) = patched_camlibs_dir() {
+                std::env::set_var("CAMLIBS", dir);
+            }
+        }
         let (tx, rx) = mpsc::channel::<CameraRequest>();
         thread::spawn(move || camera_thread_main(rx));
         CameraHandle {
@@ -185,11 +205,18 @@ impl CameraHandle {
         rx.await.map_err(reply_lost)?
     }
 
+    // Note: le drapeau d'arrêt n'est PAS remis à zéro ici mais au moment où
+    // le thread caméra commence à traiter la requête (camera_thread_main).
+    // Le remettre à l'enfilement effacerait une annulation en cours: une
+    // capture cliquée pendant qu'une pose bulb annulée se termine
+    // rétablirait stop=false avant que la boucle d'exposition ne l'observe.
+
     pub async fn capture_single(&self, save_dir: String, bulb_secs: Option<u64>) -> Result<String, String> {
         let (tx, rx) = oneshot::channel();
         self.send(CameraRequest::CaptureSingle {
             save_dir,
             bulb_secs,
+            stop: self.stop_flag.clone(),
             reply: tx,
         })?;
         rx.await.map_err(reply_lost)?
@@ -201,7 +228,6 @@ impl CameraHandle {
         save_dir: String,
         app: AppHandle,
     ) -> Result<(), String> {
-        self.stop_flag.store(false, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.send(CameraRequest::RunSequence {
             shots,
@@ -218,7 +244,6 @@ impl CameraHandle {
         params: IntervalometerParams,
         app: AppHandle,
     ) -> Result<(), String> {
-        self.stop_flag.store(false, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.send(CameraRequest::RunIntervalometer {
             params,
@@ -263,12 +288,19 @@ fn camera_thread_main(rx: mpsc::Receiver<CameraRequest>) {
             CameraRequest::StopLiveView(reply) => {
                 let _ = reply.send(state.stop_live_view());
             }
+            // Le drapeau d'arrêt est remis à zéro ici, au début du
+            // traitement, et non à l'enfilement: les requêtes étant
+            // sérialisées sur ce thread, chaque opération démarre avec un
+            // drapeau propre sans pouvoir effacer l'annulation d'une
+            // opération encore en cours.
             CameraRequest::CaptureSingle {
                 save_dir,
                 bulb_secs,
+                stop,
                 reply,
             } => {
-                let _ = reply.send(state.capture_single(&save_dir, bulb_secs));
+                stop.store(false, Ordering::SeqCst);
+                let _ = reply.send(state.capture_single(&save_dir, bulb_secs, &stop));
             }
             CameraRequest::RunSequence {
                 shots,
@@ -277,6 +309,7 @@ fn camera_thread_main(rx: mpsc::Receiver<CameraRequest>) {
                 stop,
                 reply,
             } => {
+                stop.store(false, Ordering::SeqCst);
                 let _ = reply.send(state.run_sequence(shots, &save_dir, &app, &stop));
             }
             CameraRequest::RunIntervalometer {
@@ -285,6 +318,7 @@ fn camera_thread_main(rx: mpsc::Receiver<CameraRequest>) {
                 stop,
                 reply,
             } => {
+                stop.store(false, Ordering::SeqCst);
                 let _ = reply.send(state.run_intervalometer(&params, &app, &stop));
             }
         }
@@ -311,7 +345,35 @@ impl ActorState {
             .ok_or_else(|| "Aucun appareil connecté".to_string())
     }
 
+    /// Connexion auto-réparante: le 450D se fige parfois au niveau PTP
+    /// (fermetures de session rapprochées, veille automatique en pleine
+    /// session) — l'énumération USB le voit, mais le premier échange PTP
+    /// part en timeout. Dans ce cas, une réinitialisation USB (équivalent
+    /// logiciel d'un débranchement/rebranchement) le réveille sans
+    /// intervention physique, et on retente une fois.
     fn connect(&mut self) -> Result<CameraInfo, String> {
+        match self.try_connect() {
+            Ok(info) => Ok(info),
+            Err(_first_err) => {
+                self.camera = None;
+                // Même si le reset échoue (périphérique absent ou en cours
+                // de ré-énumération — état transitoire observé), une courte
+                // attente puis un second essai coûtent peu et rattrapent
+                // les faux négatifs.
+                let reset_ok = usb_reset_canon();
+                thread::sleep(Duration::from_secs(if reset_ok { 5 } else { 2 }));
+                self.try_connect().map_err(|e| {
+                    if reset_ok {
+                        format!("{e} (même après réinitialisation USB du boîtier)")
+                    } else {
+                        e
+                    }
+                })
+            }
+        }
+    }
+
+    fn try_connect(&mut self) -> Result<CameraInfo, String> {
         let mut cameras = self
             .context
             .list_cameras()
@@ -325,6 +387,10 @@ impl ActorState {
             .get_camera(&descriptor)
             .wait()
             .map_err(|e| format!("Connexion impossible: {e}"))?;
+        // Sonde de santé: l'objet Camera peut se créer alors que le boîtier
+        // est figé — seule une vraie lecture de réglage le prouve réactif.
+        self.read_config_choice(&camera, "shutterspeed")
+            .map_err(|e| format!("L'appareil ne répond pas: {e}"))?;
         let info = CameraInfo {
             model: descriptor.model.clone(),
             port: descriptor.port.clone(),
@@ -468,15 +534,16 @@ impl ActorState {
     /// manuelle de l'obturateur pendant la durée indiquée) plutôt qu'une
     /// capture normale.
     fn capture_and_download(
-        &self,
+        &mut self,
         save_dir: &str,
         file_stem: &str,
         bulb_secs: Option<u64>,
+        stop: &Arc<AtomicBool>,
     ) -> Result<String, String> {
-        let camera = self.camera()?;
         if let Some(secs) = bulb_secs {
-            return self.capture_bulb_and_download(camera, save_dir, file_stem, secs);
+            return self.capture_bulb_and_download(save_dir, file_stem, secs, stop);
         }
+        let camera = self.camera()?;
         self.drive_autofocus(camera);
         let camera_path = camera
             .capture_image()
@@ -485,155 +552,284 @@ impl ActorState {
         self.download_camera_path(camera, &camera_path, save_dir, file_stem)
     }
 
-    /// Liste tous les dossiers "feuilles" (sans sous-dossier) de l'appareil,
-    /// par ex. `/store_00020001/DCIM/100CANON` et `.../101CANON`. Le
-    /// renumérotage Canon (un dossier DCIM est limité à 9999 fichiers) peut
-    /// faire basculer la prochaine capture dans un nouveau dossier: plutôt
-    /// que de deviner lequel est "actif", on surveille tous les candidats.
-    fn discover_leaf_folders(&self, camera: &Camera) -> Result<Vec<String>, String> {
-        let mut leaves = Vec::new();
-        let mut stack = vec![String::from("/")];
-        let mut visited = 0;
-        while let Some(current) = stack.pop() {
-            visited += 1;
-            if visited > 64 {
-                break;
-            }
-            let folders: Vec<String> = camera
-                .fs()
-                .list_folders(&current)
-                .wait()
-                .map_err(|e| format!("Impossible de lister les dossiers: {e}"))?
-                .collect();
-            if folders.is_empty() {
-                leaves.push(current);
-                continue;
-            }
-            for name in folders {
-                let path = if current == "/" {
-                    format!("/{name}")
-                } else {
-                    format!("{current}/{name}")
-                };
-                stack.push(path);
-            }
-        }
-        Ok(leaves)
+    /// Force la cible de capture « Internal RAM »: l'image ne touche jamais
+    /// la carte (le boîtier fonctionne même sans carte — utile ici, le 450D
+    /// refuse les cartes SDXC) et arrive sur l'ordinateur via l'événement
+    /// PTP FILE_ADDED.
+    fn ensure_capture_target_ram(&self, camera: &Camera) -> Result<(), String> {
+        let widget = match camera.config_key::<RadioWidget>("capturetarget").wait() {
+            Ok(w) => w,
+            Err(_) => return Ok(()),
+        };
+        // Volontairement PAS de raccourci quand la cible est déjà la RAM:
+        // c'est l'écriture elle-même qui déclenche la préparation du mode
+        // capture côté libgphoto2 (camera_prepare_capture, appelé par les
+        // chemins set_config uniquement) — l'armement sans lequel le
+        // BulbStart suivant est ignoré en silence après une mise sous
+        // tension.
+        let ram_choice = widget
+            .choices_iter()
+            .find(|c| c.to_lowercase().contains("ram"))
+            .ok_or_else(|| {
+                "Aucune cible « RAM interne » disponible pour la capture bulb".to_string()
+            })?;
+        widget
+            .set_choice(&ram_choice)
+            .and_then(|_| camera.set_config(&widget).wait().map_err(Into::into))
+            .map_err(|e| format!("Impossible de cibler la RAM interne (capturetarget): {e}"))?;
+        Ok(())
     }
 
-    /// Pose bulb: ouvre l'obturateur via le widget `bulb`, attend la durée
-    /// demandée, le referme, puis repère le nouveau fichier par différence de
-    /// listing avant de le télécharger. L'autofocus n'est pas déclenché
-    /// (poses bulb = expositions longues, typiquement en conditions de
-    /// faible lumière où l'AF automatique est peu fiable).
+    /// Pose bulb, entièrement dans la session gphoto2 interne (une seule
+    /// session PTP du début à la fin — le boîtier de 2008 tolère très mal
+    /// les ouvertures/fermetures de session autour d'une exposition):
+    /// cible RAM interne, ouverture de l'obturateur, drainage des événements
+    /// pendant la durée demandée, fermeture, puis téléchargement dès
+    /// l'événement FILE_ADDED. L'autofocus n'est pas déclenché (poses bulb =
+    /// expositions longues, typiquement en faible lumière où l'AF
+    /// automatique est peu fiable).
     ///
-    /// Note: on évite volontairement `Camera::wait_event`, qui provoque un
-    /// plantage natif (segfault) avec ce boîtier/cette version de
-    /// libgphoto2 lorsqu'il est appelé pendant/après une pose bulb.
+    /// Le drapeau `stop` écourte la pose: l'obturateur est refermé
+    /// immédiatement et l'image, exposée plus court que prévu, est
+    /// téléchargée normalement — la session survit à l'annulation.
+    ///
+    /// wait_event exige le pilote ptp2 patché (chargé via CAMLIBS, cf.
+    /// packaging/libgphoto2-*.patch): la version 2.5.34 d'origine plante en
+    /// natif dans le traitement des changements de propriété
+    /// (_get_Canon_EOS_ImageFormat lit une structure non initialisée,
+    /// camlibs/ptp2/config.c:2916).
     fn capture_bulb_and_download(
-        &self,
-        camera: &Camera,
+        &mut self,
         save_dir: &str,
         file_stem: &str,
         bulb_secs: u64,
+        stop: &Arc<AtomicBool>,
     ) -> Result<String, String> {
-        // Borne la durée: le sommeil de la pose n'est pas interruptible, une
-        // valeur aberrante (faute de frappe, appel forgé) bloquerait le
-        // thread caméra pendant des heures avec l'obturateur ouvert. 2h
-        // couvre largement les usages réels (astrophotographie comprise).
+        // Borne la durée: une valeur aberrante (faute de frappe, appel forgé)
+        // garderait l'obturateur ouvert pendant des heures. 2h couvre
+        // largement les usages réels (astrophotographie comprise).
         const MAX_BULB_SECS: u64 = 7200;
         if bulb_secs == 0 || bulb_secs > MAX_BULB_SECS {
             return Err(format!(
                 "Durée bulb invalide: {bulb_secs}s (doit être entre 1 et {MAX_BULB_SECS}s)"
             ));
         }
-        let leaves = self.discover_leaf_folders(camera)?;
-        let mut before: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
-        for leaf in &leaves {
-            let files: std::collections::HashSet<String> = camera
-                .fs()
-                .list_files(leaf)
-                .wait()
-                .map_err(|e| format!("Impossible de lister les fichiers: {e}"))?
-                .collect();
-            before.insert(leaf.clone(), files);
+        match self.bulb_exposure_once(save_dir, file_stem, bulb_secs, stop) {
+            // Refus silencieux du BulbStart (boîtier en cours
+            // d'initialisation après mise sous tension, ou digestion d'une
+            // session précédente): une session PTP neuve le débloque —
+            // vérifié sur boîtier, c'est ainsi qu'une invocation CLI
+            // fraîche réussit là où la session en cours échoue. Un seul
+            // essai supplémentaire: répéter des cycles ouverture/fermeture
+            // à vide verrouille le boîtier jusqu'au redémarrage physique
+            // (également vérifié).
+            Err(e) if e == BULB_NOT_STARTED => {
+                self.camera = None;
+                thread::sleep(Duration::from_secs(2));
+                self.connect()?;
+                self.bulb_exposure_once(save_dir, file_stem, bulb_secs, stop)
+            }
+            other => other,
+        }
+    }
+
+    /// Une tentative de pose bulb dans la session courante. Retourne
+    /// [`BULB_NOT_STARTED`] si le boîtier a ignoré silencieusement
+    /// l'ouverture (aucun écho d'exposition).
+    fn bulb_exposure_once(
+        &self,
+        save_dir: &str,
+        file_stem: &str,
+        bulb_secs: u64,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<String, String> {
+        let camera = self.camera()?;
+        self.ensure_capture_target_ram(camera)?;
+
+        // Draine la file d'événements initiale avant d'ouvrir l'obturateur:
+        // à la première capture après mise sous tension, le boîtier finit
+        // d'initialiser son mode capture (il émet un dump complet de ses
+        // propriétés) et ignore silencieusement un BulbStart envoyé pendant
+        // cette phase — le premier bulb échouait sans erreur, obturateur
+        // jamais ouvert. On lit les événements jusqu'à un timeout (file
+        // vide = boîtier prêt); sur un boîtier déjà initialisé, le premier
+        // wait_event expire immédiatement et ne coûte rien.
+        let sync_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < sync_deadline {
+            if let Ok(gphoto2::camera::CameraEvent::Timeout) =
+                camera.wait_event(Duration::from_millis(400)).wait()
+            {
+                break;
+            }
         }
 
-        let result = (|| -> Result<String, String> {
-            let open = camera
-                .config_key::<ToggleWidget>("bulb")
-                .wait()
-                .map_err(|e| format!("Mode bulb indisponible sur cet appareil: {e}"))?;
-            open.set_toggled(true);
-            camera
-                .set_config(&open)
-                .wait()
-                .map_err(|e| format!("Impossible d'ouvrir l'obturateur (bulb): {e}"))?;
-
-            // Sommeil simple, sans aucun appel caméra pendant la pose: c'est
-            // le seul point de ce flux qui reste silencieux longtemps, mais
-            // contrairement à wait_event, un thread::sleep ne peut pas
-            // planter.
-            thread::sleep(Duration::from_secs(bulb_secs));
-
-            let close = camera
-                .config_key::<ToggleWidget>("bulb")
-                .wait()
-                .map_err(|e| format!("Impossible de refermer l'obturateur (bulb): {e}"))?;
-            close.set_toggled(false);
-            camera
-                .set_config(&close)
-                .wait()
-                .map_err(|e| format!("Impossible de refermer l'obturateur (bulb): {e}"))?;
-
-            // La réduction de bruit "pose longue" de Canon (souvent activée
-            // par défaut au-delà de 1s d'exposition) traite l'image après la
-            // fermeture de l'obturateur pendant une durée pouvant approcher
-            // celle de la pose: le délai doit en tenir compte.
-            let deadline = Instant::now() + Duration::from_secs(bulb_secs + 60);
-            loop {
-                thread::sleep(Duration::from_millis(700));
-                for leaf in &leaves {
-                    let after: Vec<String> = camera
-                        .fs()
-                        .list_files(leaf)
-                        .wait()
-                        .map_err(|e| format!("Impossible de lister les fichiers: {e}"))?
-                        .collect();
-                    let known = &before[leaf];
-                    if let Some(new_name) = after.iter().find(|n| !known.contains(*n)) {
-                        let ext = Path::new(new_name)
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .unwrap_or("jpg");
-                        let local_path = Path::new(save_dir).join(format!("{file_stem}.{ext}"));
-                        camera
-                            .fs()
-                            .download_to(leaf, new_name, &local_path)
-                            .wait()
-                            .map_err(|e| format!("Téléchargement impossible: {e}"))?;
-                        return Ok(local_path.to_string_lossy().to_string());
-                    }
+        // Ouverture vérifiée: un BulbStart peut être accepté (retour OK)
+        // mais silencieusement ignoré si le boîtier n'est pas prêt —
+        // constaté à la première pose après mise sous tension et juste
+        // après la fermeture d'une session précédente. L'obturateur
+        // réellement ouvert s'annonce par un événement (« Camera Status »
+        // puis « BulbExposureTime » chaque seconde): 5s sans aucun écho =
+        // obturateur resté fermé. Dans ce cas on n'envoie PAS de bulbend:
+        // il n'y a rien à refermer, et les bulbend sur obturateur fermé
+        // font entrer le boîtier dans un état de refus persistant que seul
+        // un redémarrage physique lève (constaté à répétition).
+        let mut early_file: Option<gphoto2::file::CameraFilePath> = None;
+        let mut opened = false;
+        let bulb = camera
+            .config_key::<ToggleWidget>("bulb")
+            .wait()
+            .map_err(|e| format!("Mode bulb indisponible sur cet appareil: {e}"))?;
+        bulb.set_toggled(true);
+        camera
+            .set_config(&bulb)
+            .wait()
+            .map_err(|e| format!("Impossible d'ouvrir l'obturateur (bulb): {e}"))?;
+        let started = Instant::now();
+        let probe_deadline = started + Duration::from_secs(5);
+        while Instant::now() < probe_deadline {
+            match camera.wait_event(Duration::from_millis(500)).wait() {
+                Ok(gphoto2::camera::CameraEvent::Unknown(s))
+                    if s.contains("BulbExposureTime") || s.contains("Camera Status") =>
+                {
+                    opened = true;
+                    break;
                 }
-                if Instant::now() >= deadline {
-                    return Err(
-                        "Aucun fichier détecté après l'exposition bulb (délai dépassé)"
-                            .to_string(),
-                    );
+                Ok(gphoto2::camera::CameraEvent::NewFile(path)) => {
+                    // Exposition déjà terminée (vitesse effective
+                    // non-bulb): image à récupérer, rien à refermer.
+                    early_file = Some(path);
+                    opened = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if !opened && early_file.is_none() {
+            return Err(BULB_NOT_STARTED.to_string());
+        }
+
+        // Pendant la pose, on draine les événements (le boîtier en émet en
+        // continu, p.ex. BulbExposureTime chaque seconde): wait_event sert
+        // de sommeil, par tranches courtes pour vérifier le drapeau
+        // d'annulation. Les erreurs sont tolérées, refermer l'obturateur à
+        // l'heure prime. Un FILE_ADDED précoce est conservé: si le boîtier
+        // termine l'exposition de lui-même (molette hors bulb, vitesse
+        // effective non-bulb), l'image arrive pendant cette boucle et la
+        // jeter la perdrait définitivement.
+        let exposure_end = started + Duration::from_secs(bulb_secs);
+        while Instant::now() < exposure_end && !stop.load(Ordering::SeqCst) {
+            let remaining = exposure_end - Instant::now();
+            let slice = remaining.min(Duration::from_millis(500));
+            if let Ok(gphoto2::camera::CameraEvent::NewFile(path)) =
+                camera.wait_event(slice).wait()
+            {
+                early_file = Some(path);
+                break;
+            }
+        }
+
+        // Fermeture de l'obturateur: critique — le laisser ouvert expose le
+        // capteur indéfiniment et vide la batterie. Une erreur PTP
+        // transitoire (fréquente sur ce boîtier juste après une pose) ne
+        // doit pas faire abandonner: plusieurs tentatives espacées.
+        let mut close_err = String::new();
+        for attempt in 0..3 {
+            if attempt > 0 {
+                thread::sleep(Duration::from_secs(1));
+            }
+            let result = camera
+                .config_key::<ToggleWidget>("bulb")
+                .wait()
+                .and_then(|w| {
+                    w.set_toggled(false);
+                    camera.set_config(&w).wait()
+                });
+            match result {
+                Ok(()) => {
+                    close_err.clear();
+                    break;
+                }
+                Err(e) => close_err = e.to_string(),
+            }
+        }
+        if !close_err.is_empty() {
+            return Err(format!(
+                "Impossible de refermer l'obturateur (bulb): {close_err}. \
+                 Éteignez puis rallumez le boîtier si l'obturateur reste ouvert."
+            ));
+        }
+
+        if let Some(path) = early_file {
+            let result = self.download_camera_path(camera, &path, save_dir, file_stem);
+            self.wait_camera_ready();
+            return result;
+        }
+
+        // Draine jusqu'à FILE_ADDED, qui donne le chemin de l'image en RAM.
+        // Le délai est calé sur la durée d'exposition réelle (pas la durée
+        // demandée: une pose de 2h annulée à 10s ne doit pas bloquer le
+        // thread caméra 2h), plus une marge couvrant la réduction de bruit
+        // « pose longue » de Canon, qui traite l'image après la fermeture de
+        // l'obturateur pendant une durée pouvant approcher celle de la pose.
+        let deadline = Instant::now() + started.elapsed() + Duration::from_secs(60);
+        let mut last_err = String::new();
+        while Instant::now() < deadline {
+            match camera.wait_event(Duration::from_secs(2)).wait() {
+                Ok(gphoto2::camera::CameraEvent::NewFile(path)) => {
+                    let result = self.download_camera_path(camera, &path, save_dir, file_stem);
+                    // Le boîtier reste occupé quelques secondes après une
+                    // pose (traitement interne); sans cette attente, le
+                    // déclenchement suivant d'une séquence échouerait avec
+                    // « Unspecified error ».
+                    self.wait_camera_ready();
+                    return result;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    last_err = e.to_string();
+                    thread::sleep(Duration::from_millis(300));
                 }
             }
-        })();
-
-        result
+        }
+        let detail = if last_err.is_empty() {
+            String::new()
+        } else {
+            format!(" (dernière erreur: {last_err})")
+        };
+        Err(format!(
+            "Aucun fichier détecté après l'exposition bulb (délai dépassé){detail}"
+        ))
     }
 
-    fn capture_single(&self, save_dir: &str, bulb_secs: Option<u64>) -> Result<String, String> {
+    /// Attend (au plus 20s) que le boîtier réponde à nouveau à une lecture
+    /// de réglage anodine. Sans appareil connecté, retourne immédiatement.
+    fn wait_camera_ready(&self) {
+        let Ok(camera) = self.camera() else { return };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if camera
+                .config_key::<RadioWidget>("shutterspeed")
+                .wait()
+                .is_ok()
+            {
+                return;
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    fn capture_single(
+        &mut self,
+        save_dir: &str,
+        bulb_secs: Option<u64>,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<String, String> {
         std::fs::create_dir_all(save_dir).map_err(|e| format!("Dossier invalide: {e}"))?;
         let stem = format!("capture_{}", timestamp());
-        self.capture_and_download(save_dir, &stem, bulb_secs)
+        self.capture_and_download(save_dir, &stem, bulb_secs, stop)
     }
 
-    fn apply_shot_config(&self, camera: &Camera, shot: &ShotConfigLike) -> Result<(), String> {
+    fn apply_shot_config(&self, shot: &ShotConfigLike) -> Result<(), String> {
         if let Some(v) = &shot.iso {
             self.set_config("iso", v)?;
         }
@@ -643,19 +839,26 @@ impl ActorState {
         if let Some(v) = &shot.aperture {
             self.set_config("aperture", v)?;
         }
-        let _ = camera;
         Ok(())
     }
 
     fn run_sequence(
-        &self,
+        &mut self,
         shots: Vec<ShotConfig>,
         save_dir: &str,
         app: &AppHandle,
         stop: &Arc<AtomicBool>,
     ) -> Result<(), String> {
         std::fs::create_dir_all(save_dir).map_err(|e| format!("Dossier invalide: {e}"))?;
-        let camera = self.camera()?;
+        // Vitesse effective au fil des plans (un plan « (inchangé) » hérite
+        // de celle du plan précédent, ou du réglage courant du boîtier au
+        // départ): permet de refuser clairement un plan en bulb sans durée,
+        // qui partirait sinon dans la capture normale et échouerait avec un
+        // « Unspecified error » cryptique.
+        let mut effective_shutter = self
+            .read_config_choice(self.camera()?, "shutterspeed")
+            .map(|c| c.current)
+            .unwrap_or_default();
         let total = shots.len();
         for (index, shot) in shots.into_iter().enumerate() {
             if stop.load(Ordering::SeqCst) {
@@ -666,14 +869,22 @@ impl ActorState {
                 .label
                 .clone()
                 .unwrap_or_else(|| format!("Plan {}", index + 1));
-            if let Err(e) = self.apply_shot_config(
-                camera,
-                &ShotConfigLike {
-                    iso: shot.iso.clone(),
-                    shutterspeed: shot.shutterspeed.clone(),
-                    aperture: shot.aperture.clone(),
-                },
-            ) {
+            if let Some(s) = &shot.shutterspeed {
+                effective_shutter = s.clone();
+            }
+            if effective_shutter == "bulb" && shot.bulb_secs.is_none() {
+                let e = format!(
+                    "Plan {}: vitesse « bulb » sans durée — renseignez la colonne Bulb (s) ou choisissez une autre vitesse",
+                    index + 1
+                );
+                emit_progress(app, index, total, &label, None, false, Some(e.clone()));
+                return Err(e);
+            }
+            if let Err(e) = self.apply_shot_config(&ShotConfigLike {
+                iso: shot.iso.clone(),
+                shutterspeed: shot.shutterspeed.clone(),
+                aperture: shot.aperture.clone(),
+            }) {
                 emit_progress(app, index, total, &label, None, false, Some(e.clone()));
                 return Err(e);
             }
@@ -685,7 +896,7 @@ impl ActorState {
                 }
             }
             let stem = format!("seq_{:03}_{}", index + 1, timestamp());
-            match self.capture_and_download(save_dir, &stem, shot.bulb_secs) {
+            match self.capture_and_download(save_dir, &stem, shot.bulb_secs, stop) {
                 Ok(path) => emit_progress(app, index + 1, total, &label, Some(path), false, None),
                 Err(e) => {
                     emit_progress(app, index, total, &label, None, false, Some(e.clone()));
@@ -698,21 +909,37 @@ impl ActorState {
     }
 
     fn run_intervalometer(
-        &self,
+        &mut self,
         params: &IntervalometerParams,
         app: &AppHandle,
         stop: &Arc<AtomicBool>,
     ) -> Result<(), String> {
         std::fs::create_dir_all(&params.save_dir).map_err(|e| format!("Dossier invalide: {e}"))?;
-        let camera = self.camera()?;
-        self.apply_shot_config(
-            camera,
-            &ShotConfigLike {
-                iso: params.iso.clone(),
-                shutterspeed: params.shutterspeed.clone(),
-                aperture: params.aperture.clone(),
-            },
-        )?;
+        self.camera()?;
+        self.apply_shot_config(&ShotConfigLike {
+            iso: params.iso.clone(),
+            shutterspeed: params.shutterspeed.clone(),
+            aperture: params.aperture.clone(),
+        })?;
+        // Même garde-fou que pour les séquences: en vitesse bulb (choisie
+        // ici ou héritée du réglage courant du boîtier), une durée est
+        // indispensable. La lecture PTP (coûteuse) n'a lieu que si la
+        // vitesse n'a pas été fournie explicitement.
+        if params.bulb_secs.is_none() {
+            let current = match &params.shutterspeed {
+                Some(s) => s.clone(),
+                None => self
+                    .read_config_choice(self.camera()?, "shutterspeed")
+                    .map(|c| c.current)
+                    .unwrap_or_default(),
+            };
+            if current == "bulb" {
+                return Err(
+                    "Vitesse « bulb » sans durée — renseignez la durée bulb ou choisissez une autre vitesse"
+                        .to_string(),
+                );
+            }
+        }
 
         let start = Instant::now();
         let deadline = params.duration_secs.map(Duration::from_secs);
@@ -735,7 +962,7 @@ impl ActorState {
                 }
             }
             let stem = format!("interval_{:04}_{}", taken + 1, timestamp());
-            match self.capture_and_download(&params.save_dir, &stem, params.bulb_secs) {
+            match self.capture_and_download(&params.save_dir, &stem, params.bulb_secs, stop) {
                 Ok(path) => {
                     taken += 1;
                     emit_progress(
@@ -773,6 +1000,98 @@ struct ShotConfigLike {
     iso: Option<String>,
     shutterspeed: Option<String>,
     aperture: Option<String>,
+}
+
+/// Dossier contenant le pilote libgphoto2 `ptp2.so` patché (correctif du
+/// plantage natif décrit dans capture_bulb_and_download, voir
+/// packaging/libgphoto2-*.patch). Cherché dans l'ordre: variable
+/// d'environnement dédiée, emplacement du paquet installé, puis dossier
+/// `camlibs/` du dépôt (mode développement, cwd = src-tauri). S'il est
+/// introuvable, gphoto2 utilise le pilote système — fonctionnel mais exposé
+/// au plantage aléatoire.
+pub fn patched_camlibs_dir() -> Option<String> {
+    if let Ok(dir) = std::env::var("CANON_REMOTE_CAMLIBS") {
+        if Path::new(&dir).join("ptp2.so").exists() {
+            return Some(dir);
+        }
+    }
+    for dir in ["/usr/lib/canon-remote/camlibs", "camlibs"] {
+        if Path::new(dir).join("ptp2.so").exists() {
+            // Chemin absolu: le sous-processus peut avoir un autre cwd.
+            if let Ok(abs) = std::fs::canonicalize(dir) {
+                return Some(abs.to_string_lossy().to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Réinitialisation USB du boîtier Canon (équivalent logiciel d'un
+/// débranchement/rebranchement): localise dans sysfs les périphériques
+/// Canon (idVendor 04a9) exposant une interface « Still Imaging » (classe
+/// USB 06, le transport PTP des appareils photo — pour ne jamais toucher
+/// une imprimante ou un scanner Canon) et envoie l'ioctl USBDEVFS_RESET
+/// sur leur nœud /dev/bus/usb. Spécifique Linux, comme le reste du projet.
+pub(crate) fn usb_reset_canon() -> bool {
+    const USBDEVFS_RESET: libc::c_ulong = 0x5514;
+    let Ok(entries) = std::fs::read_dir("/sys/bus/usb/devices") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let dev_path = entry.path();
+        let vendor = match std::fs::read_to_string(dev_path.join("idVendor")) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if vendor.trim() != "04a9" || !has_still_imaging_interface(&dev_path) {
+            continue;
+        }
+        let bus: u32 = match std::fs::read_to_string(dev_path.join("busnum"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+        {
+            Some(n) => n,
+            None => continue,
+        };
+        let dev: u32 = match std::fs::read_to_string(dev_path.join("devnum"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+        {
+            Some(n) => n,
+            None => continue,
+        };
+        let node = match std::ffi::CString::new(format!("/dev/bus/usb/{bus:03}/{dev:03}")) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        unsafe {
+            let fd = libc::open(node.as_ptr(), libc::O_WRONLY);
+            if fd < 0 {
+                // Périphérique inaccessible (droits, débranché entre-temps):
+                // essayer les autres candidats plutôt qu'abandonner.
+                continue;
+            }
+            let ok = libc::ioctl(fd, USBDEVFS_RESET, 0) == 0;
+            libc::close(fd);
+            if ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Vrai si le périphérique sysfs expose au moins une interface de classe
+/// USB 06 (« Still Imaging », le transport PTP des appareils photo).
+fn has_still_imaging_interface(dev_path: &Path) -> bool {
+    let Ok(children) = std::fs::read_dir(dev_path) else {
+        return false;
+    };
+    children.flatten().any(|iface| {
+        std::fs::read_to_string(iface.path().join("bInterfaceClass"))
+            .map(|c| c.trim() == "06")
+            .unwrap_or(false)
+    })
 }
 
 fn sleep_interruptible(total: Duration, stop: &Arc<AtomicBool>) {

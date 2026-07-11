@@ -1,6 +1,6 @@
 [package]
 name = "canon-remote"
-version = "0.1.0"
+version = "0.2.0"
 description = "Interface de contrôle à distance pour Canon EOS 450D via gphoto2"
 edition = "2021"
 
@@ -15,6 +15,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
 tokio = { version = "1", features = ["sync", "rt-multi-thread", "macros"] }
+libc = "0.2"
+
+[dev-dependencies]
+# Uniquement pour les exemples de diagnostic matériel (examples/):
+# RUST_LOG=trace fait remonter les logs internes de libgphoto2.
+env_logger = "0.11"
 
 [[bin]]
 name = "canon-remote"

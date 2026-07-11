@@ -30,6 +30,7 @@ const langSelect = document.getElementById("lang-select");
 const inputSaveDir = document.getElementById("input-save-dir");
 const btnPickSaveDir = document.getElementById("btn-pick-save-dir");
 const btnCaptureSingle = document.getElementById("btn-capture-single");
+const btnBulbCancel = document.getElementById("btn-bulb-cancel");
 const manualCaptureLog = document.getElementById("manual-capture-log");
 
 const liveviewImg = document.getElementById("liveview-img");
@@ -335,6 +336,10 @@ async function doManualCapture() {
   }
   btnCaptureSingle.disabled = true;
   const bulbSecs = selShutter.value === "bulb" ? Number(manualBulbSecs.value) || 30 : null;
+  if (bulbSecs) {
+    btnBulbCancel.classList.remove("hidden");
+    setMessage(t("msg_bulb_running", { secs: bulbSecs }));
+  }
   try {
     const path = await invoke("capture_single", { saveDir, bulbSecs });
     const li = document.createElement("li");
@@ -348,9 +353,21 @@ async function doManualCapture() {
     manualCaptureLog.prepend(li);
     setMessage(t("msg_capture_failed", { error: e }), true);
   } finally {
+    btnBulbCancel.classList.add("hidden");
     btnCaptureSingle.disabled = !connected;
   }
 }
+
+// Écourte la pose bulb en cours: l'obturateur est refermé immédiatement et
+// l'image déjà exposée est téléchargée normalement.
+btnBulbCancel.addEventListener("click", () => {
+  btnBulbCancel.disabled = true;
+  invoke("stop_running")
+    .catch(() => {})
+    .finally(() => {
+      btnBulbCancel.disabled = false;
+    });
+});
 
 // --- Live view ---
 async function liveViewLoop() {
@@ -402,23 +419,38 @@ btnLiveShoot.addEventListener("click", async () => {
 });
 
 // --- Séquence ---
+// Chaque plan porte des valeurs concrètes: pas d'option « (inchangé) »
+// (source d'erreurs, notamment un plan héritant silencieusement de la
+// vitesse bulb sans durée). Les champs vides sont comblés par
+// normalizeShotsData avant affichage et avant lancement.
 function buildSelectEl(field, currentValue, choice) {
   const select = document.createElement("select");
   select.dataset.field = field;
-  const unchangedOpt = document.createElement("option");
-  unchangedOpt.value = "";
-  unchangedOpt.textContent = t("option_unchanged");
-  select.appendChild(unchangedOpt);
-  if (choice) {
-    for (const c of choice.choices) {
-      const opt = document.createElement("option");
-      opt.value = c;
-      opt.textContent = c;
-      if (c === currentValue) opt.selected = true;
-      select.appendChild(opt);
-    }
+  fillSelect(select, choice, false);
+  if (choice && currentValue && choice.choices.includes(currentValue)) {
+    select.value = currentValue;
   }
   return select;
+}
+
+// Comble les champs vides d'un plan: valeurs du plan précédent, sinon
+// réglages courants du boîtier (premier plan). Les plans déjà renseignés ne
+// sont jamais modifiés. Sans appareil connecté (pas de choix connus), les
+// champs restent vides et le lancement est refusé.
+function normalizeShotsData() {
+  shotsData.forEach((shot, i) => {
+    for (const field of ["iso", "shutterspeed", "aperture"]) {
+      if (shot[field]) continue;
+      if (i > 0 && shotsData[i - 1][field]) {
+        shot[field] = shotsData[i - 1][field];
+      } else if (configChoices[field] && configChoices[field].current) {
+        shot[field] = configChoices[field].current;
+      }
+    }
+    if (i > 0 && shot.shutterspeed === "bulb" && !shot.bulb && shotsData[i - 1].bulb) {
+      shot.bulb = shotsData[i - 1].bulb;
+    }
+  });
 }
 
 // Construit chaque ligne via les API DOM (et non innerHTML + interpolation de
@@ -426,6 +458,7 @@ function buildSelectEl(field, currentValue, choice) {
 // sont assignées comme propriétés (`.value`), jamais insérées dans un
 // fragment HTML sérialisé, pour exclure toute injection HTML/JS.
 function renderShotsTable() {
+  normalizeShotsData();
   shotsTbody.innerHTML = "";
   shotsData.forEach((shot, i) => {
     const tr = document.createElement("tr");
@@ -516,7 +549,17 @@ shotsTbody.addEventListener("click", (e) => {
 });
 
 btnAddShot.addEventListener("click", () => {
-  shotsData.push({ label: "", iso: "", shutterspeed: "", aperture: "", delay: 0, bulb: 0 });
+  // Le nouveau plan part des valeurs du plan précédent (via
+  // normalizeShotsData au rendu): plus prévisible que « (inchangé) ».
+  const previous = shotsData[shotsData.length - 1];
+  shotsData.push({
+    label: "",
+    iso: "",
+    shutterspeed: "",
+    aperture: "",
+    delay: previous ? previous.delay : 0,
+    bulb: 0,
+  });
   renderShotsTable();
 });
 // Un premier plan par défaut
@@ -639,6 +682,18 @@ btnSeqStart.addEventListener("click", async () => {
   if (shotsData.length === 0) {
     setMessage(t("msg_add_shot_required"), true);
     return;
+  }
+  normalizeShotsData();
+  for (let i = 0; i < shotsData.length; i++) {
+    const s = shotsData[i];
+    if (!s.iso || !s.shutterspeed || !s.aperture) {
+      setMessage(t("msg_shot_fields_required", { n: i + 1 }), true);
+      return;
+    }
+    if (s.shutterspeed === "bulb" && !(Number(s.bulb) > 0)) {
+      setMessage(t("msg_shot_bulb_secs_required", { n: i + 1 }), true);
+      return;
+    }
   }
   const shots = shotsData.map(shotToPayload);
   activeRun = "sequence";

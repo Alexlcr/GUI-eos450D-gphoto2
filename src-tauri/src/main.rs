@@ -8,6 +8,9 @@ mod config;
 use camera::CameraHandle;
 
 fn main() {
+    // Le chargement du pilote libgphoto2 patché (variable CAMLIBS, cf.
+    // camlibs/ et packaging/) est assuré par CameraHandle::new, unique
+    // point d'initialisation de gphoto2 — y compris pour les exemples.
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(CameraHandle::new())

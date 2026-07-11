@@ -1,0 +1,18 @@
+--- ptp-pack-orig.c	2026-07-07 15:04:05.173032125 +0200
++++ libgphoto2-2.5.34/camlibs/ptp2/ptp-pack.c	2026-07-07 14:57:23.153973130 +0200
+@@ -965,6 +965,15 @@
+ duplicate_DevicePropDesc(const PTPDevicePropDesc *src, PTPDevicePropDesc *dst) {
+ 	int i;
+ 
++	/* PATCH LOCAL (Canon EOS Remote): dst est une structure de pile non
++	 * initialisée chez certains appelants (camera_wait_for_event,
++	 * PTP_EOSEvent_PropertyChanged). Sans ce memset, le cas
++	 * FormFlag==PTP_DPFF_None laisse FORM.Enum.{NumberOfValues,
++	 * SupportedValue} avec des valeurs poubelle, et les getters de config.c
++	 * (p.ex. _get_Canon_EOS_ImageFormat, config.c:2916) plantent en les
++	 * déréférençant. */
++	memset (dst, 0, sizeof (*dst));
++
+ 	dst->DevicePropCode	= src->DevicePropCode;
+ 	dst->DataType		= src->DataType;
+ 	dst->GetSet		= src->GetSet;

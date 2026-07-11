@@ -1,5 +1,5 @@
 pkgname=canon-remote
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Interface graphique pour piloter un Canon EOS via gphoto2 (live view, séquences, intervallomètre)"
 arch=('x86_64')
@@ -21,6 +21,10 @@ build() {
 
 package() {
   install -Dm755 "$startdir/src-tauri/target/release/canon-remote" "$pkgdir/usr/bin/canon-remote"
+  # Pilote libgphoto2 ptp2 patché, chargé via CAMLIBS par l'application
+  # (correctif du plantage d'événements indispensable au mode bulb, cf.
+  # packaging/ et la section « Bulb mode notes » du README).
+  install -Dm755 "$startdir/src-tauri/camlibs/ptp2.so" "$pkgdir/usr/lib/canon-remote/camlibs/ptp2.so"
   install -Dm644 "$startdir/packaging/canon-remote.desktop" "$pkgdir/usr/share/applications/canon-remote.desktop"
   install -Dm644 "$startdir/src-tauri/icons/icon.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/canon-remote.png"
   install -Dm644 "$startdir/LICENSE" "$pkgdir/usr/share/licenses/canon-remote/LICENSE"
