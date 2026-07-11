@@ -78,19 +78,19 @@ sudo pacman -U canon-remote-*.pkg.tar.zst
 A ready-to-install package is available in [`release/`](release/):
 
 ```
-sudo pacman -U release/canon-remote-0.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U release/canon-remote-0.2.0-1-x86_64.pkg.tar.zst
 ```
 
 Verify its integrity before installing:
 
 ```
-sha256sum release/canon-remote-0.1.0-1-x86_64.pkg.tar.zst
+sha256sum release/canon-remote-0.2.0-1-x86_64.pkg.tar.zst
 ```
 
 Expected checksum:
 
 ```
-1421e4213c973c15f62823ea9bf3946146c2aca2a7124d9e9175444001d2499c
+1db79eb2625626bf49335c58a4af6b21be303ba8b7c9c8896cbbf1a56fbd13e1
 ```
 
 ## Known limitations
