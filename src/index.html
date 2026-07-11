@@ -28,6 +28,7 @@
     <button class="tab-btn active" data-tab="liveview" data-i18n="tab_liveview">Live View</button>
     <button class="tab-btn" data-tab="sequence" data-i18n="tab_sequence">Séquence</button>
     <button class="tab-btn" data-tab="interval" data-i18n="tab_interval">Intervallomètre</button>
+    <button class="tab-btn" data-tab="viewer" data-i18n="tab_viewer">Visualiseur</button>
   </nav>
 
   <main class="content">
@@ -199,6 +200,36 @@
           <button id="btn-int-stop" class="btn" disabled data-i18n="btn_stop">Arrêter</button>
         </div>
         <div id="int-progress" class="progress-area"></div>
+      </div>
+    </section>
+
+    <!-- VISUALISEUR -->
+    <section id="tab-viewer" class="tab-panel">
+      <div class="card">
+        <div class="form-row viewer-toolbar">
+          <label class="grow"><span data-i18n="label_viewer_dir">Dossier d'images</span>
+            <div class="input-with-btn">
+              <input id="viewer-dir" type="text" placeholder="/home/.../Photos" />
+              <button id="btn-pick-viewer-dir" class="btn" data-i18n="btn_browse">Parcourir…</button>
+            </div>
+          </label>
+          <label class="viewer-raw-switch" title="">
+            <input id="viewer-raw-mode" type="checkbox" />
+            <span data-i18n="viewer_raw_mode">Rendu RAW</span>
+          </label>
+        </div>
+        <div id="viewer-main" class="viewer-main">
+          <img id="viewer-img" alt="" />
+          <div id="viewer-placeholder" class="viewer-placeholder" data-i18n="viewer_placeholder">
+            Choisissez un dossier, ou capturez une photo: elle s'affichera ici.
+          </div>
+          <div id="viewer-loading" class="viewer-loading hidden" data-i18n="viewer_loading">Chargement…</div>
+        </div>
+        <div class="viewer-statusbar">
+          <span id="viewer-filename" class="hint"></span>
+          <span id="viewer-zoom-hint" class="hint" data-i18n="viewer_zoom_hint">Clic sur l'image: zoom 100 % / ajuster</span>
+        </div>
+        <div id="viewer-strip" class="viewer-strip"></div>
       </div>
     </section>
   </main>

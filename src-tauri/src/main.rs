@@ -4,6 +4,7 @@
 mod camera;
 mod commands;
 mod config;
+mod viewer;
 
 use camera::CameraHandle;
 
@@ -26,6 +27,9 @@ fn main() {
             commands::run_sequence,
             commands::run_intervalometer,
             commands::stop_running,
+            commands::viewer_list_images,
+            commands::viewer_get_preview,
+            commands::viewer_get_thumbnail,
             commands::load_config,
             commands::save_config,
         ])

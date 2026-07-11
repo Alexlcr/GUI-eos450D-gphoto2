@@ -346,6 +346,7 @@ async function doManualCapture() {
     li.textContent = path;
     manualCaptureLog.prepend(li);
     setMessage(t("msg_photo_saved", { path }));
+    viewerOnCapture(path);
   } catch (e) {
     const li = document.createElement("li");
     li.className = "error";
@@ -667,6 +668,7 @@ listen("capture-progress", (event) => {
   const p = event.payload;
   if (activeRun === "sequence") renderProgress(seqProgress, p);
   else if (activeRun === "interval") renderProgress(intProgress, p);
+  if (p.file_path) viewerOnCapture(p.file_path);
   if (p.done) {
     activeRun = null;
     setRunButtonsState();
@@ -759,6 +761,122 @@ btnIntStart.addEventListener("click", async () => {
 
 btnIntStop.addEventListener("click", async () => {
   await invoke("stop_running");
+});
+
+// --- Visualiseur ---
+const viewerDir = document.getElementById("viewer-dir");
+const btnPickViewerDir = document.getElementById("btn-pick-viewer-dir");
+const viewerRawMode = document.getElementById("viewer-raw-mode");
+const viewerImg = document.getElementById("viewer-img");
+const viewerPlaceholder = document.getElementById("viewer-placeholder");
+const viewerLoading = document.getElementById("viewer-loading");
+const viewerFilename = document.getElementById("viewer-filename");
+const viewerStrip = document.getElementById("viewer-strip");
+
+let viewerFiles = [];
+let viewerSelectedPath = null;
+// Jeton d'annulation logique: seule la dernière demande d'affichage a le
+// droit de peindre (un rendu RAW de 4s ne doit pas écraser une image
+// sélectionnée entre-temps).
+let viewerLoadToken = 0;
+
+async function viewerRefreshDir() {
+  const dir = viewerDir.value.trim();
+  viewerStrip.innerHTML = "";
+  if (!dir) return;
+  try {
+    viewerFiles = await invoke("viewer_list_images", { dir });
+  } catch (e) {
+    setMessage(t("msg_viewer_error", { error: e }), true);
+    return;
+  }
+  if (viewerFiles.length === 0) {
+    setMessage(t("msg_viewer_empty_dir"));
+    return;
+  }
+  for (const f of viewerFiles) {
+    const cell = document.createElement("button");
+    cell.className = "viewer-thumb";
+    cell.title = f.name;
+    cell.dataset.path = f.path;
+    cell.addEventListener("click", () => viewerShow(f.path));
+    viewerStrip.appendChild(cell);
+  }
+  viewerLoadThumbs();
+  // Affiche la plus récente si rien n'est déjà sélectionné dans ce dossier.
+  if (!viewerSelectedPath || !viewerFiles.some((f) => f.path === viewerSelectedPath)) {
+    viewerShow(viewerFiles[0].path);
+  }
+}
+
+// Charge les vignettes séquentiellement: chacune ne pèse que ~2 Ko et le
+// backend répond en millisecondes, mais un dossier de centaines de fichiers
+// ne doit pas partir en rafale de commandes parallèles.
+async function viewerLoadThumbs() {
+  for (const cell of Array.from(viewerStrip.children)) {
+    if (cell.dataset.loaded) continue;
+    try {
+      const b64 = await invoke("viewer_get_thumbnail", { path: cell.dataset.path });
+      const img = document.createElement("img");
+      img.src = "data:image/jpeg;base64," + b64;
+      img.alt = "";
+      cell.appendChild(img);
+      cell.dataset.loaded = "1";
+    } catch (e) {
+      cell.classList.add("viewer-thumb-error");
+      cell.textContent = "✕";
+    }
+  }
+}
+
+async function viewerShow(path) {
+  const token = ++viewerLoadToken;
+  viewerSelectedPath = path;
+  for (const cell of viewerStrip.children) {
+    cell.classList.toggle("selected", cell.dataset.path === path);
+  }
+  const name = path.split("/").pop();
+  viewerFilename.textContent = name;
+  viewerPlaceholder.classList.add("hidden");
+  viewerLoading.classList.remove("hidden");
+  try {
+    const b64 = await invoke("viewer_get_preview", {
+      path,
+      rawMode: viewerRawMode.checked,
+    });
+    if (token !== viewerLoadToken) return; // une demande plus récente a gagné
+    viewerImg.src = "data:image/jpeg;base64," + b64;
+    viewerImg.classList.add("visible");
+    viewerImg.classList.remove("zoom100");
+  } catch (e) {
+    if (token !== viewerLoadToken) return;
+    setMessage(t("msg_viewer_error", { error: e }), true);
+  } finally {
+    if (token === viewerLoadToken) viewerLoading.classList.add("hidden");
+  }
+}
+
+// Appelé après chaque capture réussie: montre l'image et rafraîchit la
+// pellicule si le dossier affiché est celui de la capture.
+function viewerOnCapture(path) {
+  if (!path || !path.includes("/")) return;
+  const dir = path.slice(0, path.lastIndexOf("/"));
+  if (!viewerDir.value.trim()) {
+    viewerDir.value = dir;
+  }
+  if (viewerDir.value.trim() === dir) {
+    viewerSelectedPath = path;
+    viewerRefreshDir().then(() => viewerShow(path));
+  }
+}
+
+btnPickViewerDir.addEventListener("click", () => pickDirectory(viewerDir, viewerRefreshDir));
+viewerDir.addEventListener("change", viewerRefreshDir);
+viewerRawMode.addEventListener("change", () => {
+  if (viewerSelectedPath) viewerShow(viewerSelectedPath);
+});
+viewerImg.addEventListener("click", () => {
+  viewerImg.classList.toggle("zoom100");
 });
 
 // --- Langue ---
