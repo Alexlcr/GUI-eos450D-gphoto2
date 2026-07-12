@@ -775,99 +775,166 @@ const viewerStrip = document.getElementById("viewer-strip");
 
 let viewerFiles = [];
 let viewerSelectedPath = null;
-// Jeton d'annulation logique: seule la dernière demande d'affichage a le
-// droit de peindre (un rendu RAW de 4s ne doit pas écraser une image
-// sélectionnée entre-temps).
+// Générations: seule la demande la plus récente a le droit de toucher au
+// DOM. viewerLoadToken protège l'image principale (un rendu RAW de 4 s ne
+// doit pas écraser une sélection plus récente), viewerStripGen protège la
+// pellicule (un changement de dossier doit stopper net le chargement de
+// vignettes de l'ancien dossier).
 let viewerLoadToken = 0;
+let viewerStripGen = 0;
+// Cache des aperçus déjà calculés (clé: chemin|mode). Rend le va-et-vient
+// JPEG ↔ RAW instantané au lieu de recoûter un dématriçage à chaque bascule.
+const viewerPreviewCache = new Map();
+const VIEWER_CACHE_MAX = 8;
 
-async function viewerRefreshDir() {
-  const dir = viewerDir.value.trim();
-  viewerStrip.innerHTML = "";
-  if (!dir) return;
+function viewerLocalError(text) {
+  // Les messages du visualiseur restent DANS le visualiseur: setMessage
+  // écraserait la progression d'une séquence en cours dans la barre globale.
+  viewerFilename.textContent = text;
+}
+
+function viewerMakeCell(file) {
+  const cell = document.createElement("button");
+  cell.className = "viewer-thumb";
+  cell.title = file.name;
+  cell.dataset.path = file.path;
+  cell.addEventListener("click", () => viewerShow(file.path));
+  return cell;
+}
+
+async function viewerLoadThumb(cell) {
+  if (cell.dataset.loaded) return;
   try {
-    viewerFiles = await invoke("viewer_list_images", { dir });
+    const b64 = await invoke("viewer_get_thumbnail", { path: cell.dataset.path });
+    const img = document.createElement("img");
+    img.src = "data:image/jpeg;base64," + b64;
+    img.alt = "";
+    cell.appendChild(img);
+    cell.dataset.loaded = "1";
   } catch (e) {
-    setMessage(t("msg_viewer_error", { error: e }), true);
-    return;
-  }
-  if (viewerFiles.length === 0) {
-    setMessage(t("msg_viewer_empty_dir"));
-    return;
-  }
-  for (const f of viewerFiles) {
-    const cell = document.createElement("button");
-    cell.className = "viewer-thumb";
-    cell.title = f.name;
-    cell.dataset.path = f.path;
-    cell.addEventListener("click", () => viewerShow(f.path));
-    viewerStrip.appendChild(cell);
-  }
-  viewerLoadThumbs();
-  // Affiche la plus récente si rien n'est déjà sélectionné dans ce dossier.
-  if (!viewerSelectedPath || !viewerFiles.some((f) => f.path === viewerSelectedPath)) {
-    viewerShow(viewerFiles[0].path);
+    cell.classList.add("viewer-thumb-error");
+    cell.textContent = "\u2715";
+    cell.dataset.loaded = "1";
   }
 }
 
-// Charge les vignettes séquentiellement: chacune ne pèse que ~2 Ko et le
-// backend répond en millisecondes, mais un dossier de centaines de fichiers
-// ne doit pas partir en rafale de commandes parallèles.
-async function viewerLoadThumbs() {
-  for (const cell of Array.from(viewerStrip.children)) {
-    if (cell.dataset.loaded) continue;
-    try {
-      const b64 = await invoke("viewer_get_thumbnail", { path: cell.dataset.path });
-      const img = document.createElement("img");
-      img.src = "data:image/jpeg;base64," + b64;
-      img.alt = "";
-      cell.appendChild(img);
-      cell.dataset.loaded = "1";
-    } catch (e) {
-      cell.classList.add("viewer-thumb-error");
-      cell.textContent = "✕";
+// Charge les vignettes par petits lots: assez de parallélisme pour remplir
+// vite un grand dossier, sans rafale illimitée de commandes; la génération
+// interrompt les lots dès que la pellicule est reconstruite.
+async function viewerLoadThumbs(gen) {
+  const cells = Array.from(viewerStrip.children);
+  const BATCH = 4;
+  for (let i = 0; i < cells.length; i += BATCH) {
+    if (gen !== viewerStripGen) return;
+    await Promise.all(cells.slice(i, i + BATCH).map(viewerLoadThumb));
+  }
+}
+
+async function viewerRefreshDir() {
+  const dir = viewerDir.value.trim();
+  if (!dir) return;
+  const gen = ++viewerStripGen;
+  let files;
+  try {
+    files = await invoke("viewer_list_images", { dir });
+  } catch (e) {
+    if (gen === viewerStripGen) viewerLocalError(t("msg_viewer_error", { error: e }));
+    return;
+  }
+  if (gen !== viewerStripGen) return; // un rafraîchissement plus récent a gagné
+  viewerFiles = files;
+  viewerStrip.innerHTML = "";
+  if (viewerFiles.length === 0) {
+    viewerLocalError(t("msg_viewer_empty_dir"));
+    return;
+  }
+  for (const f of viewerFiles) {
+    viewerStrip.appendChild(viewerMakeCell(f));
+  }
+  viewerLoadThumbs(gen);
+  if (!viewerSelectedPath || !viewerFiles.some((f) => f.path === viewerSelectedPath)) {
+    viewerShow(viewerFiles[0].path);
+  } else {
+    for (const cell of viewerStrip.children) {
+      cell.classList.toggle("selected", cell.dataset.path === viewerSelectedPath);
     }
   }
 }
 
-async function viewerShow(path) {
+async function viewerFetchPreview(path, rawMode) {
+  const key = path + "|" + (rawMode ? "raw" : "jpeg");
+  if (viewerPreviewCache.has(key)) return viewerPreviewCache.get(key);
+  const b64 = await invoke("viewer_get_preview", { path, rawMode });
+  viewerPreviewCache.set(key, b64);
+  if (viewerPreviewCache.size > VIEWER_CACHE_MAX) {
+    viewerPreviewCache.delete(viewerPreviewCache.keys().next().value);
+  }
+  return b64;
+}
+
+// `autoMode`: affichage déclenché par une capture (séquence, intervallo-
+// mètre…) — toujours en aperçu embarqué, même si l'interrupteur RAW est
+// actif: un dématriçage de plusieurs secondes par prise s'accumulerait plus
+// vite que les captures n'arrivent.
+async function viewerShow(path, autoMode = false) {
   const token = ++viewerLoadToken;
   viewerSelectedPath = path;
   for (const cell of viewerStrip.children) {
     cell.classList.toggle("selected", cell.dataset.path === path);
   }
-  const name = path.split("/").pop();
-  viewerFilename.textContent = name;
-  viewerPlaceholder.classList.add("hidden");
+  const rawMode = autoMode ? false : viewerRawMode.checked;
   viewerLoading.classList.remove("hidden");
+  viewerRawMode.disabled = true;
   try {
-    const b64 = await invoke("viewer_get_preview", {
-      path,
-      rawMode: viewerRawMode.checked,
-    });
-    if (token !== viewerLoadToken) return; // une demande plus récente a gagné
+    const b64 = await viewerFetchPreview(path, rawMode);
+    if (token !== viewerLoadToken) return;
     viewerImg.src = "data:image/jpeg;base64," + b64;
     viewerImg.classList.add("visible");
     viewerImg.classList.remove("zoom100");
+    viewerPlaceholder.classList.add("hidden");
+    viewerFilename.textContent = path.split("/").pop();
   } catch (e) {
     if (token !== viewerLoadToken) return;
-    setMessage(t("msg_viewer_error", { error: e }), true);
+    // Échec: ne pas laisser l'image précédente passer pour le fichier
+    // sélectionné — on la retire et on nomme l'erreur.
+    viewerImg.classList.remove("visible");
+    viewerImg.removeAttribute("src");
+    viewerPlaceholder.classList.remove("hidden");
+    viewerLocalError(path.split("/").pop() + " — " + t("msg_viewer_error", { error: e }));
   } finally {
-    if (token === viewerLoadToken) viewerLoading.classList.add("hidden");
+    if (token === viewerLoadToken) {
+      viewerLoading.classList.add("hidden");
+      viewerRawMode.disabled = false;
+    }
   }
 }
 
-// Appelé après chaque capture réussie: montre l'image et rafraîchit la
-// pellicule si le dossier affiché est celui de la capture.
+function viewerSameDir(a, b) {
+  const norm = (d) => d.replace(/\/+$/, "");
+  return norm(a) === norm(b);
+}
+
+// Appelé après chaque capture réussie: insertion incrémentale (une cellule
+// en tête de pellicule), jamais de reconstruction complète — un
+// intervallomètre de N prises dans un dossier de M images coûterait sinon
+// N×M extractions de vignettes.
 function viewerOnCapture(path) {
   if (!path || !path.includes("/")) return;
   const dir = path.slice(0, path.lastIndexOf("/"));
   if (!viewerDir.value.trim()) {
     viewerDir.value = dir;
-  }
-  if (viewerDir.value.trim() === dir) {
     viewerSelectedPath = path;
-    viewerRefreshDir().then(() => viewerShow(path));
+    viewerRefreshDir();
+    return;
   }
+  if (!viewerSameDir(viewerDir.value.trim(), dir)) return;
+  if (viewerFiles.some((f) => f.path === path)) return;
+  const file = { name: path.split("/").pop(), path, modified_ms: Date.now() };
+  viewerFiles.unshift(file);
+  const cell = viewerMakeCell(file);
+  viewerStrip.prepend(cell);
+  viewerLoadThumb(cell);
+  viewerShow(path, true);
 }
 
 btnPickViewerDir.addEventListener("click", () => pickDirectory(viewerDir, viewerRefreshDir));

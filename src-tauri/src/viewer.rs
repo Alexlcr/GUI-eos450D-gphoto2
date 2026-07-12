@@ -21,7 +21,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 /// Extensions ouvertes par le visualiseur (comparaison insensible à la casse).
-const RAW_EXTS: [&str; 2] = ["cr2", "crw"];
+const RAW_EXTS: [&str; 1] = ["cr2"];
 const JPEG_EXTS: [&str; 2] = ["jpg", "jpeg"];
 
 #[derive(Serialize, Clone, Debug)]
@@ -102,9 +102,100 @@ pub fn thumbnail_base64(path: &str) -> Result<String, String> {
         extract_jpeg_blob(p, BlobKind::Thumbnail)
             .or_else(|_| extract_jpeg_blob(p, BlobKind::Preview))?
     } else {
-        std::fs::read(p).map_err(|e| format!("Fichier illisible: {e}"))?
+        // JPEG natif: la vignette EXIF (~2 Ko) plutôt que le fichier entier
+        // — un dossier de JPEG boîtier (3-10 Mo pièce) transformerait sinon
+        // la pellicule en gigaoctets de base64 côté interface.
+        match exif_thumbnail(p) {
+            Ok(thumb) => thumb,
+            Err(_) => {
+                const MAX_INLINE_JPEG: u64 = 2 * 1024 * 1024;
+                let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(u64::MAX);
+                if size > MAX_INLINE_JPEG {
+                    return Err(
+                        "JPEG sans vignette EXIF, trop lourd pour la pellicule".to_string()
+                    );
+                }
+                std::fs::read(p).map_err(|e| format!("Fichier illisible: {e}"))?
+            }
+        }
     };
     Ok(STANDARD.encode(jpeg))
+}
+
+/// Extrait la vignette EXIF d'un fichier JPEG: segment APP1 « Exif », qui
+/// contient un mini-TIFF little-endian dont l'IFD1 pointe la vignette via
+/// les tags JPEGInterchangeFormat. Les offsets y sont relatifs au début du
+/// mini-TIFF. (Les EXIF big-endian, rares côté Canon, sont refusés et
+/// retombent sur le comportement de secours de l'appelant.)
+fn exif_thumbnail(path: &Path) -> Result<Vec<u8>, String> {
+    let mut file = File::open(path).map_err(|e| format!("Fichier illisible: {e}"))?;
+    // L'APP1 est plafonné à 64 Kio par le format et arrive en tête de fichier.
+    let mut head = vec![0u8; 128 * 1024];
+    let n = file
+        .read(&mut head)
+        .map_err(|e| format!("Lecture impossible: {e}"))?;
+    head.truncate(n);
+    if head.len() < 4 || head[0..2] != [0xFF, 0xD8] {
+        return Err("Pas un JPEG".to_string());
+    }
+    // Balaye les segments jusqu'à APP1/Exif.
+    let mut pos = 2usize;
+    let tiff_start = loop {
+        if pos + 4 > head.len() || head[pos] != 0xFF {
+            return Err("Segment APP1 Exif introuvable".to_string());
+        }
+        let marker = head[pos + 1];
+        let seg_len = u16::from_be_bytes([head[pos + 2], head[pos + 3]]) as usize;
+        if marker == 0xE1 && head.get(pos + 4..pos + 10) == Some(b"Exif\x00\x00") {
+            break pos + 10;
+        }
+        // SOS (début des données image): plus aucun APP1 possible après.
+        if marker == 0xDA {
+            return Err("Segment APP1 Exif introuvable".to_string());
+        }
+        pos += 2 + seg_len;
+    };
+    let tiff = head
+        .get(tiff_start..)
+        .ok_or("APP1 tronqué")?;
+    if tiff.len() < 8 || &tiff[0..4] != b"II\x2a\x00" {
+        return Err("EXIF non little-endian".to_string());
+    }
+    let u16le = |o: usize| tiff.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u32le = |o: usize| {
+        tiff.get(o..o + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let mut ifd_off = u32le(4).ok_or("EXIF tronqué")? as usize;
+    for _ in 0..2 {
+        // IFD0 (métadonnées) puis IFD1 (vignette)
+        if ifd_off == 0 {
+            break;
+        }
+        let count = u16le(ifd_off).ok_or("EXIF tronqué")? as usize;
+        let (mut off, mut len) = (None, None);
+        for i in 0..count {
+            let e = ifd_off + 2 + i * 12;
+            let (Some(tag), Some(val)) = (u16le(e), u32le(e + 8)) else {
+                break;
+            };
+            match tag {
+                TAG_JPEG_OFFSET => off = Some(val as usize),
+                TAG_JPEG_BYTES => len = Some(val as usize),
+                _ => {}
+            }
+        }
+        if let (Some(o), Some(l)) = (off, len) {
+            let blob = tiff
+                .get(o..o.saturating_add(l))
+                .ok_or("Vignette EXIF hors du segment")?;
+            if blob.starts_with(&[0xFF, 0xD8]) {
+                return Ok(blob.to_vec());
+            }
+        }
+        ifd_off = u32le(ifd_off + 2 + count * 12).ok_or("EXIF tronqué")? as usize;
+    }
+    Err("Pas de vignette EXIF".to_string())
 }
 
 /// Rendu RAW réel (dématriçage complet), en JPEG encodé base64. Lent
@@ -169,12 +260,15 @@ fn extract_jpeg_blob(path: &Path, kind: BlobKind) -> Result<Vec<u8>, String> {
             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     };
 
-    // Parcourt la chaîne d'IFD et collecte les blobs JPEG candidats:
-    // (offset, longueur) via strip (avec Compression=6) ou via les tags
-    // JPEGInterchangeFormat.
+    // Parcourt la chaîne d'IFD et collecte les blobs JPEG candidats. La
+    // sélection est STRUCTURELLE, pas par taille: dans un CR2, le strip
+    // JPEG d'IFD0 est toujours l'aperçu, et les tags JPEGInterchangeFormat
+    // (n'importe quel IFD précoce) désignent des vignettes — tandis que le
+    // strip des IFD suivants est le capteur en JPEG lossless (Compression=6
+    // lui aussi!), inaffichable: ne jamais le retenir.
     let mut candidates: Vec<(u32, u32)> = Vec::new();
     let mut ifd_off = u32le(4).ok_or("En-tête tronqué")? as usize;
-    for _ in 0..4 {
+    for ifd_index in 0..4 {
         if ifd_off == 0 {
             break;
         }
@@ -203,10 +297,9 @@ fn extract_jpeg_blob(path: &Path, kind: BlobKind) -> Result<Vec<u8>, String> {
         if let (Some(o), Some(l)) = (jpeg_off, jpeg_len) {
             candidates.push((o, l));
         }
-        // Un strip n'est un JPEG affichable que si Compression=6 — le RAW
-        // lui-même (lossless JPEG, Compression=6 aussi sur certains IFD)
-        // est écarté plus bas par la limite de taille.
-        if compression == Some(COMPRESSION_JPEG) {
+        // Strip retenu uniquement sur IFD0 (l'aperçu, par construction du
+        // format) et si Compression=6.
+        if ifd_index == 0 && compression == Some(COMPRESSION_JPEG) {
             if let (Some(o), Some(l)) = (strip_off, strip_len) {
                 candidates.push((o, l));
             }
@@ -217,10 +310,10 @@ fn extract_jpeg_blob(path: &Path, kind: BlobKind) -> Result<Vec<u8>, String> {
         };
     }
 
-    // Écarte les blobs invraisemblables pour un aperçu (le RAW lossless du
-    // 450D fait ~8 Mo; ses aperçus font 1,6 Ko à ~70 Ko).
-    const MAX_PREVIEW_BYTES: u32 = 4 * 1024 * 1024;
-    candidates.retain(|&(_, l)| l > 0 && l <= MAX_PREVIEW_BYTES);
+    // Garde-fou d'allocation face à un fichier corrompu (une longueur
+    // aberrante ne doit pas allouer des gigaoctets).
+    const MAX_BLOB_BYTES: u32 = 64 * 1024 * 1024;
+    candidates.retain(|&(_, l)| l > 0 && l <= MAX_BLOB_BYTES);
     if candidates.is_empty() {
         return Err("Aucun aperçu JPEG embarqué trouvé".to_string());
     }
