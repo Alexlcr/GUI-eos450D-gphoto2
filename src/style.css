@@ -461,6 +461,49 @@ select:disabled, input:disabled {
   white-space: nowrap;
   padding-bottom: 8px;
   cursor: pointer;
+  user-select: none;
+}
+
+/* La checkbox est rendue comme un interrupteur coulissant: piste arrondie,
+   bouton rond qui glisse, couleur d'accent quand le mode RAW est actif. */
+.viewer-raw-switch input {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 42px;
+  height: 24px;
+  margin: 0;
+  border-radius: 12px;
+  background: var(--border);
+  position: relative;
+  cursor: pointer;
+  transition: background 0.15s ease;
+  flex: 0 0 auto;
+}
+
+.viewer-raw-switch input::before {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--text-dim);
+  transition: transform 0.15s ease, background 0.15s ease;
+}
+
+.viewer-raw-switch input:checked {
+  background: var(--accent);
+}
+
+.viewer-raw-switch input:checked::before {
+  transform: translateX(18px);
+  background: #fff;
+}
+
+.viewer-raw-switch input:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
 }
 
 .viewer-main {

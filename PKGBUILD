@@ -25,7 +25,10 @@ package() {
   # (correctif du plantage d'événements indispensable au mode bulb, cf.
   # packaging/ et la section « Bulb mode notes » du README).
   install -Dm755 "$startdir/src-tauri/camlibs/ptp2.so" "$pkgdir/usr/lib/canon-remote/camlibs/ptp2.so"
-  install -Dm644 "$startdir/packaging/canon-remote.desktop" "$pkgdir/usr/share/applications/canon-remote.desktop"
-  install -Dm644 "$startdir/src-tauri/icons/icon.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/canon-remote.png"
+  # Nom canonique Freedesktop = identifiant Tauri (io.github.alexlcr.canonremote):
+  # sous Wayland (KDE/GNOME), la barre des tâches associe la fenêtre à son
+  # icône en cherchant le fichier .desktop portant le nom de l'app_id.
+  install -Dm644 "$startdir/packaging/io.github.alexlcr.canonremote.desktop" "$pkgdir/usr/share/applications/io.github.alexlcr.canonremote.desktop"
+  install -Dm644 "$startdir/src-tauri/icons/icon.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/io.github.alexlcr.canonremote.png"
   install -Dm644 "$startdir/LICENSE" "$pkgdir/usr/share/licenses/canon-remote/LICENSE"
 }
