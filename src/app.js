@@ -923,8 +923,13 @@ function viewerOnCapture(path) {
   const dir = path.slice(0, path.lastIndexOf("/"));
   if (!viewerDir.value.trim()) {
     viewerDir.value = dir;
+    // Pré-sélectionner le chemin fait tomber viewerRefreshDir dans sa
+    // branche « déjà sélectionné », qui n'appelle pas viewerShow: il faut
+    // afficher explicitement la capture une fois la pellicule construite.
     viewerSelectedPath = path;
-    viewerRefreshDir();
+    viewerRefreshDir().then(() => {
+      if (viewerSelectedPath === path) viewerShow(path, true);
+    });
     return;
   }
   if (!viewerSameDir(viewerDir.value.trim(), dir)) return;
