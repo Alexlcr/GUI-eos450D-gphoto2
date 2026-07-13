@@ -1,6 +1,6 @@
 [package]
 name = "canon-remote"
-version = "0.2.0"
+version = "0.3.0"
 description = "Interface de contrôle à distance pour Canon EOS 450D via gphoto2"
 edition = "2021"
 

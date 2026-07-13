@@ -1,5 +1,5 @@
 pkgname=canon-remote
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Interface graphique pour piloter un Canon EOS via gphoto2 (live view, séquences, intervallomètre)"
 arch=('x86_64')
