@@ -31,6 +31,10 @@ The interface is available in **French, English, German, and Russian**
   the whole run)
 - Bulb exposure support with a configurable duration timer, cancellable
   mid-exposure (the shortened image is kept) — see the Bulb mode notes below
+- Image viewer: browse a folder of CR2/JPEG images with a thumbnail
+  filmstrip, 100 % zoom, automatic display of each capture, and two display
+  modes — instant embedded JPEG preview (default) or real full-resolution
+  RAW rendering to judge focus
 - Persistent configuration (save folders, saved sequences)
 
 ## Tech stack
@@ -78,19 +82,19 @@ sudo pacman -U canon-remote-*.pkg.tar.zst
 A ready-to-install package is available in [`release/`](release/):
 
 ```
-sudo pacman -U release/canon-remote-0.2.0-1-x86_64.pkg.tar.zst
+sudo pacman -U release/canon-remote-0.3.0-1-x86_64.pkg.tar.zst
 ```
 
 Verify its integrity before installing:
 
 ```
-sha256sum release/canon-remote-0.2.0-1-x86_64.pkg.tar.zst
+sha256sum release/canon-remote-0.3.0-1-x86_64.pkg.tar.zst
 ```
 
 Expected checksum:
 
 ```
-1db79eb2625626bf49335c58a4af6b21be303ba8b7c9c8896cbbf1a56fbd13e1
+caff0621fdbee70aab92b3d74c3fe1c2d386c977ef6b2ce0a7ceae6fa5fb6678
 ```
 
 ## Known limitations

@@ -1,5 +1,5 @@
 pkgname=canon-remote
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Interface graphique pour piloter un Canon EOS via gphoto2 (live view, séquences, intervallomètre)"
 arch=('x86_64')
@@ -16,7 +16,9 @@ build() {
   # panique, infos de débogage) pour ne pas divulguer le répertoire personnel
   # ni le nom d'utilisateur de la machine de build.
   export RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$startdir=/build"
-  cargo build --release --locked
+  # custom-protocol = mode production de Tauri: sans elle le contexte généré
+  # (cfg dev) embarque le chemin absolu du projet dans le binaire.
+  cargo build --release --locked --features custom-protocol
 }
 
 package() {
@@ -25,7 +27,10 @@ package() {
   # (correctif du plantage d'événements indispensable au mode bulb, cf.
   # packaging/ et la section « Bulb mode notes » du README).
   install -Dm755 "$startdir/src-tauri/camlibs/ptp2.so" "$pkgdir/usr/lib/canon-remote/camlibs/ptp2.so"
-  install -Dm644 "$startdir/packaging/canon-remote.desktop" "$pkgdir/usr/share/applications/canon-remote.desktop"
-  install -Dm644 "$startdir/src-tauri/icons/icon.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/canon-remote.png"
+  # Nom canonique Freedesktop = identifiant Tauri (io.github.alexlcr.canonremote):
+  # sous Wayland (KDE/GNOME), la barre des tâches associe la fenêtre à son
+  # icône en cherchant le fichier .desktop portant le nom de l'app_id.
+  install -Dm644 "$startdir/packaging/io.github.alexlcr.canonremote.desktop" "$pkgdir/usr/share/applications/io.github.alexlcr.canonremote.desktop"
+  install -Dm644 "$startdir/src-tauri/icons/icon.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/io.github.alexlcr.canonremote.png"
   install -Dm644 "$startdir/LICENSE" "$pkgdir/usr/share/licenses/canon-remote/LICENSE"
 }

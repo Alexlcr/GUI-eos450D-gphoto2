@@ -448,3 +448,157 @@ select:disabled, input:disabled {
   font-size: 12px;
   min-height: 26px;
 }
+
+/* --- Visualiseur --- */
+.viewer-toolbar {
+  align-items: flex-end;
+}
+
+.viewer-raw-switch {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+  padding-bottom: 8px;
+  cursor: pointer;
+  user-select: none;
+}
+
+/* La checkbox est rendue comme un interrupteur coulissant: piste arrondie,
+   bouton rond qui glisse, couleur d'accent quand le mode RAW est actif. */
+.viewer-raw-switch input {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 42px;
+  height: 24px;
+  margin: 0;
+  border-radius: 12px;
+  background: var(--border);
+  position: relative;
+  cursor: pointer;
+  transition: background 0.15s ease;
+  flex: 0 0 auto;
+}
+
+.viewer-raw-switch input::before {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--text-dim);
+  transition: transform 0.15s ease, background 0.15s ease;
+}
+
+.viewer-raw-switch input:checked {
+  background: var(--accent);
+}
+
+.viewer-raw-switch input:checked::before {
+  transform: translateX(18px);
+  background: #fff;
+}
+
+.viewer-raw-switch input:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.viewer-main {
+  position: relative;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  min-height: 340px;
+  max-height: 62vh;
+  overflow: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 12px 0 6px;
+}
+
+#viewer-img {
+  display: none;
+  max-width: 100%;
+  max-height: 60vh;
+  object-fit: contain;
+  cursor: zoom-in;
+}
+
+#viewer-img.visible {
+  display: block;
+}
+
+/* Zoom 100 %: taille naturelle de l'image, la zone devient défilable. */
+#viewer-img.zoom100 {
+  max-width: none;
+  max-height: none;
+  cursor: zoom-out;
+}
+
+.viewer-main:has(#viewer-img.zoom100) {
+  display: block;
+}
+
+.viewer-placeholder {
+  color: var(--text-dim);
+  padding: 40px 16px;
+  text-align: center;
+}
+
+.viewer-loading {
+  position: absolute;
+  top: 10px;
+  right: 14px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 10px;
+  color: var(--text-dim);
+}
+
+.viewer-statusbar {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.viewer-strip {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 6px 2px;
+  min-height: 86px;
+}
+
+.viewer-thumb {
+  flex: 0 0 auto;
+  width: 104px;
+  height: 74px;
+  padding: 0;
+  background: var(--bg);
+  border: 2px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+  overflow: hidden;
+  color: var(--text-dim);
+}
+
+.viewer-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.viewer-thumb.selected {
+  border-color: var(--accent);
+}
+
+.viewer-thumb-error {
+  font-size: 18px;
+}

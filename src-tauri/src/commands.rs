@@ -1,7 +1,18 @@
 use crate::camera::{CameraHandle, CameraInfo, ConfigChoice, ConfigChoices, IntervalometerParams, ShotConfig};
 use crate::config::{self, AppConfig};
+use crate::viewer;
 use std::collections::HashMap;
 use tauri::{AppHandle, State};
+
+/// Exécute un travail bloquant (I/O disque, décodage RAW) hors du thread
+/// async de Tauri, pour ne jamais figer l'interface.
+async fn blocking<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(job)
+        .await
+        .map_err(|e| format!("Tâche interrompue: {e}"))?
+}
 
 #[tauri::command]
 pub async fn connect_camera(state: State<'_, CameraHandle>) -> Result<CameraInfo, String> {
@@ -76,6 +87,32 @@ pub async fn run_intervalometer(
 pub fn stop_running(state: State<'_, CameraHandle>) -> Result<(), String> {
     state.stop_running();
     Ok(())
+}
+
+// --- Visualiseur d'images ---
+// Indépendant du thread caméra: le visualiseur reste utilisable pendant
+// une séquence ou une pose (seul le CPU est partagé, pas l'USB).
+
+#[tauri::command]
+pub async fn viewer_list_images(dir: String) -> Result<Vec<viewer::ImageEntry>, String> {
+    blocking(move || viewer::list_images(&dir)).await
+}
+
+#[tauri::command]
+pub async fn viewer_get_preview(path: String, raw_mode: bool) -> Result<String, String> {
+    blocking(move || {
+        if raw_mode {
+            viewer::raw_render_base64(&path)
+        } else {
+            viewer::preview_base64(&path)
+        }
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn viewer_get_thumbnail(path: String) -> Result<String, String> {
+    blocking(move || viewer::thumbnail_base64(&path)).await
 }
 
 #[tauri::command]
