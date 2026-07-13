@@ -16,7 +16,9 @@ build() {
   # panique, infos de débogage) pour ne pas divulguer le répertoire personnel
   # ni le nom d'utilisateur de la machine de build.
   export RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$startdir=/build"
-  cargo build --release --locked
+  # custom-protocol = mode production de Tauri: sans elle le contexte généré
+  # (cfg dev) embarque le chemin absolu du projet dans le binaire.
+  cargo build --release --locked --features custom-protocol
 }
 
 package() {

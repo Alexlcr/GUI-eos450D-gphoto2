@@ -19,6 +19,14 @@ libc = "0.2"
 imagepipe = "0.5.0"
 jpeg-encoder = "0.7.0"
 
+[features]
+# Mode production de Tauri (assets servis par le protocole embarqué, cfg
+# `dev` désactivé). Sans elle, `cargo build --release` produit un binaire en
+# mode dev qui embarque le chemin absolu du projet — donc le répertoire
+# personnel — dans le contexte généré. `cargo tauri build` l'active de
+# lui-même; le PKGBUILD doit la passer explicitement.
+custom-protocol = ["tauri/custom-protocol"]
+
 [dev-dependencies]
 # Uniquement pour les exemples de diagnostic matériel (examples/):
 # RUST_LOG=trace fait remonter les logs internes de libgphoto2.
