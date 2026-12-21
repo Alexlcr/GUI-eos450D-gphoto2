@@ -1,10 +1,36 @@
-const { invoke } = window.__TAURI__.core;
+const { invoke: tauriInvoke } = window.__TAURI__.core;
+
+async function invoke(command, args) {
+  const started = performance.now();
+  try {
+    return await tauriInvoke(command, args);
+  } finally {
+    // Preview timings are sampled separately to avoid an extra IPC per frame.
+    if (command !== "capture_preview_frame" && command !== "frontend_diagnostic") {
+      tauriInvoke("frontend_command_timing", {
+        command, durationMs: performance.now() - started
+      }).catch(() => {});
+    }
+  }
+}
+
+window.addEventListener("error", () => diagnostic("js_error"));
+window.addEventListener("unhandledrejection", () => diagnostic("js_error"));
 const { listen } = window.__TAURI__.event;
 
 let connected = false;
 let configChoices = { iso: null, shutterspeed: null, aperture: null };
 let liveViewActive = false;
 let liveViewTimer = null;
+let liveViewGeneration = 0;
+let lastPreviewDiagnostic = 0;
+let frameWindowStart = 0;
+let presentedFrames = 0;
+
+function diagnostic(event, duration = 0) {
+  // Diagnostic delivery must never interrupt camera operations.
+  tauriInvoke("frontend_diagnostic", { event, durationMs: duration }).catch(() => {});
+}
 let activeRun = null; // 'sequence' | 'interval' | null
 let shotsData = [];
 let appConfig = { manual_save_dir: null, sequence_save_dir: null, interval_save_dir: null, saved_sequences: [] };
@@ -24,6 +50,7 @@ const selAperture = document.getElementById("sel-aperture");
 const manualBulbWrap = document.getElementById("manual-bulb-wrap");
 const manualBulbSecs = document.getElementById("manual-bulb-secs");
 const btnRefreshConfig = document.getElementById("btn-refresh-config");
+const btnPopupFlash = document.getElementById("btn-popup-flash");
 const advancedSettingsBody = document.getElementById("advanced-settings-body");
 const langSelect = document.getElementById("lang-select");
 
@@ -33,10 +60,12 @@ const btnCaptureSingle = document.getElementById("btn-capture-single");
 const btnBulbCancel = document.getElementById("btn-bulb-cancel");
 const manualCaptureLog = document.getElementById("manual-capture-log");
 
-const liveviewImg = document.getElementById("liveview-img");
+let liveviewImg = document.getElementById("liveview-img");
+let liveviewBack = document.getElementById("liveview-img-next");
 const liveviewPlaceholder = document.getElementById("liveview-placeholder");
 const btnLiveStart = document.getElementById("btn-liveview-start");
 const btnLiveStop = document.getElementById("btn-liveview-stop");
+const btnLiveAf = document.getElementById("btn-liveview-af");
 const btnLiveShoot = document.getElementById("btn-liveview-shoot");
 const liveviewStatus = document.getElementById("liveview-status");
 
@@ -198,6 +227,20 @@ function setConnectedUi(isConnected, info) {
   btnCaptureSingle.disabled = !isConnected;
   btnLiveStart.disabled = !isConnected;
   btnLiveShoot.disabled = !isConnected;
+  btnLiveAf.disabled = true;
+  btnPopupFlash.disabled = true;
+  btnPopupFlash.classList.add("hidden");
+  if (isConnected) {
+    invoke("flash_available").then(available => {
+      if (connected && available) {
+        btnPopupFlash.classList.remove("hidden");
+        btnPopupFlash.disabled = false;
+      }
+    }).catch(() => {});
+    invoke("focus_available").then(available => {
+      if (connected) btnLiveAf.disabled = !available;
+    }).catch(() => {});
+  }
   btnSeqStart.disabled = !isConnected;
   btnIntStart.disabled = !isConnected;
   if (!isConnected) {
@@ -229,12 +272,28 @@ btnConnect.addEventListener("click", async () => {
 
 btnDisconnect.addEventListener("click", async () => {
   try {
+    if (focusActive) await releaseFocus();
     await invoke("disconnect_camera");
   } catch (e) {
     // ignore
   }
+  clearTimeout(focusReleaseTimer);
+  focusActive = false;
+  btnLiveAf.textContent = "AF";
   setConnectedUi(false, {});
   setMessage(t("msg_disconnected"));
+});
+
+btnPopupFlash.addEventListener("click", async () => {
+  btnPopupFlash.disabled = true;
+  try {
+    await invoke("popup_flash");
+    setMessage(t("msg_popup_flash_requested"));
+  } catch (e) {
+    setMessage(t("msg_popup_flash_failed", { error: e }), true);
+  } finally {
+    btnPopupFlash.disabled = !connected;
+  }
 });
 
 async function loadConfigChoices() {
@@ -329,25 +388,36 @@ btnCaptureSingle.addEventListener("click", async () => {
 });
 
 async function doManualCapture() {
+  diagnostic("shoot_click");
   const saveDir = inputSaveDir.value.trim();
   if (!saveDir) {
     setMessage(t("msg_choose_save_dir"), true);
     return;
   }
   btnCaptureSingle.disabled = true;
+  btnLiveShoot.disabled = true;
+  const resumeLive = liveViewActive;
   const bulbSecs = selShutter.value === "bulb" ? Number(manualBulbSecs.value) || 30 : null;
   if (bulbSecs) {
     btnBulbCancel.classList.remove("hidden");
     setMessage(t("msg_bulb_running", { secs: bulbSecs }));
   }
   try {
+    // Stop frame polling. The camera actor handles the viewfinder transition
+    // immediately before capture in the same serialized operation.
+    if (focusActive) await releaseFocus();
+    if (focusActive) throw new Error(t("msg_af_release_failed"));
+    if (resumeLive) await stopLiveView(false);
+    const started = performance.now();
     const path = await invoke("capture_single", { saveDir, bulbSecs });
+    diagnostic("shoot_ipc", performance.now() - started);
     const li = document.createElement("li");
     li.textContent = path;
     manualCaptureLog.prepend(li);
     setMessage(t("msg_photo_saved", { path }));
     viewerOnCapture(path);
   } catch (e) {
+    diagnostic("shoot_error");
     const li = document.createElement("li");
     li.className = "error";
     li.textContent = t("msg_error_prefix", { error: e });
@@ -356,6 +426,8 @@ async function doManualCapture() {
   } finally {
     btnBulbCancel.classList.add("hidden");
     btnCaptureSingle.disabled = !connected;
+    btnLiveShoot.disabled = !connected;
+    if (resumeLive && connected) startLiveView();
   }
 }
 
@@ -371,46 +443,168 @@ btnBulbCancel.addEventListener("click", () => {
 });
 
 // --- Live view ---
-async function liveViewLoop() {
-  if (!liveViewActive) return;
+// Limit USB polling to 15 requests per second. Time spent capturing and
+// decoding counts toward the interval, and frames never overlap.
+const LIVE_VIEW_INTERVAL_MS = 1000 / 15;
+
+async function liveViewLoop(generation) {
+  if (!liveViewActive || generation !== liveViewGeneration) return;
+  const started = performance.now();
+  let failed = false;
   try {
     const b64 = await invoke("capture_preview_frame");
-    liveviewImg.src = "data:image/jpeg;base64," + b64;
-    liveviewImg.classList.add("visible");
+    if (!liveViewActive || generation !== liveViewGeneration) return;
+    const now = performance.now();
+    if (now - lastPreviewDiagnostic > 1000) {
+      diagnostic("preview_ipc", now - started);
+      lastPreviewDiagnostic = now;
+    }
+    const next = liveviewBack;
+    next.dataset.requestStarted = String(started);
+    const url = "data:image/jpeg;base64," + b64;
+    if (typeof next.decode === "function") {
+      next.src = url;
+      await next.decode();
+    } else {
+      await new Promise((resolve, reject) => {
+        next.onload = resolve;
+        next.onerror = reject;
+        next.src = url;
+      });
+      next.onload = null;
+      next.onerror = null;
+    }
+    if (!liveViewActive || generation !== liveViewGeneration) return;
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    if (!liveViewActive || generation !== liveViewGeneration) return;
+    // Keep the previous frame visible until the decoded frame is ready.
+    next.classList.add("visible");
+    liveviewImg.classList.remove("visible");
+    [liveviewImg, liveviewBack] = [next, liveviewImg];
+    recordPresentedFrame(started);
     liveviewPlaceholder.classList.add("hidden");
     liveviewStatus.textContent = "";
   } catch (e) {
+    if (!liveViewActive || generation !== liveViewGeneration) return;
+    failed = true;
     liveviewStatus.textContent = t("msg_liveview_error", { error: e });
   }
-  if (liveViewActive) {
-    liveViewTimer = setTimeout(liveViewLoop, 150);
+  if (liveViewActive && generation === liveViewGeneration) {
+    const delay = failed ? 500 : Math.max(0, LIVE_VIEW_INTERVAL_MS - (performance.now() - started));
+    liveViewTimer = setTimeout(() => liveViewLoop(generation), delay);
   }
 }
+
+function recordPresentedFrame(started) {
+  const now = performance.now();
+  if (!frameWindowStart) frameWindowStart = now;
+  presentedFrames++;
+  if (now - frameWindowStart >= 1000) {
+    diagnostic("preview_fps", presentedFrames * 1000 / (now - frameWindowStart));
+    frameWindowStart = now;
+    presentedFrames = 0;
+  }
+  if (now - lastPreviewDiagnostic < 100) {
+    diagnostic("image_loaded", now - started);
+  }
+}
+
+let focusStatusTimer = null;
+let focusReleaseTimer = null;
+let focusActive = false;
+let focusChanging = false;
+let focusReleasePromise = null;
+
+function releaseFocus() {
+  // Concurrent callers (capture, blur, timeout) share one release
+  // instead of racing or giving up while it is in flight.
+  if (focusReleasePromise) return focusReleasePromise;
+  if (!focusActive) return Promise.resolve();
+  focusReleasePromise = doReleaseFocus().finally(() => {
+    focusReleasePromise = null;
+  });
+  return focusReleasePromise;
+}
+
+async function doReleaseFocus() {
+  clearTimeout(focusReleaseTimer);
+  focusChanging = true;
+  try {
+    await invoke("set_autofocus", { active: false });
+    focusActive = false;
+    btnLiveAf.textContent = "AF";
+  } catch (e) {
+    setMessage(String(e), true);
+  } finally {
+    focusChanging = false;
+    btnLiveAf.disabled = !connected;
+  }
+}
+
+btnLiveAf.addEventListener("click", async () => {
+  if (focusChanging) return;
+  if (focusActive) {
+    await releaseFocus();
+    return;
+  }
+  clearTimeout(focusStatusTimer);
+  focusChanging = true;
+  btnLiveAf.disabled = true;
+  const focusStatus = document.getElementById("focus-status");
+  focusStatus.textContent = t("msg_af_running");
+  diagnostic("focus_start");
+  try {
+    await invoke("set_autofocus", { active: true });
+    focusActive = true;
+    btnLiveAf.textContent = t("btn_af_stop");
+    focusStatus.textContent = t("msg_af_triggered");
+    // Allow the lens more time to hunt. Release automatically if the user
+    // leaves the operation running.
+    focusReleaseTimer = setTimeout(releaseFocus, 5000);
+  } catch (e) {
+    focusStatus.textContent = t("msg_af_error");
+    setMessage(String(e), true);
+    diagnostic("focus_error");
+  } finally {
+    focusChanging = false;
+    btnLiveAf.disabled = !connected;
+    focusStatusTimer = setTimeout(() => { focusStatus.textContent = ""; }, 2500);
+  }
+});
+
+window.addEventListener("blur", releaseFocus);
 
 function startLiveView() {
   if (liveViewActive) return;
   liveViewActive = true;
+  frameWindowStart = 0;
+  presentedFrames = 0;
   btnLiveStart.disabled = true;
   btnLiveStop.disabled = false;
-  liveViewLoop();
+  diagnostic("live_start");
+  liveViewLoop(++liveViewGeneration);
 }
 
-function stopLiveView() {
+function stopLiveView(stopCamera = true) {
   const wasActive = liveViewActive;
   liveViewActive = false;
+  liveViewGeneration++;
+  if (wasActive) diagnostic("live_stop");
   if (liveViewTimer) clearTimeout(liveViewTimer);
   btnLiveStart.disabled = !connected;
   btnLiveStop.disabled = true;
   liveviewImg.classList.remove("visible");
+  liveviewBack.classList.remove("visible");
   liveviewPlaceholder.classList.remove("hidden");
   liveviewStatus.textContent = "";
-  if (wasActive && connected) {
-    invoke("stop_live_view").catch((e) => setMessage(t("msg_liveview_stop_error", { error: e }), true));
+  if (stopCamera && wasActive && connected) {
+    return invoke("stop_live_view");
   }
+  return Promise.resolve();
 }
 
 btnLiveStart.addEventListener("click", startLiveView);
-btnLiveStop.addEventListener("click", stopLiveView);
+btnLiveStop.addEventListener("click", () => stopLiveView().catch(e => setMessage(t("msg_liveview_stop_error", { error: e }), true)));
 btnLiveShoot.addEventListener("click", async () => {
   if (!inputSaveDir.value.trim()) {
     setMessage(t("msg_choose_save_dir_liveview"), true);

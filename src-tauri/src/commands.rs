@@ -124,3 +124,47 @@ pub fn load_config(app: AppHandle) -> Result<AppConfig, String> {
 pub fn save_config(app: AppHandle, config: AppConfig) -> Result<(), String> {
     config::save(&app, &config)
 }
+
+#[tauri::command]
+pub async fn focus_available(state: State<'_, CameraHandle>) -> Result<bool, String> {
+    state.focus_available().await
+}
+
+// Accept only fixed diagnostic categories and numeric timings from the UI.
+#[tauri::command]
+pub fn frontend_diagnostic(event: String, duration_ms: f64) {
+    if matches!(event.as_str(), "js_error" | "live_start" | "live_stop" | "preview_fps" | "preview_ipc" | "image_loaded" | "image_error" | "shoot_click" | "shoot_ipc" | "shoot_error" | "focus_start" | "focus_end" | "focus_error") && duration_ms.is_finite() {
+        if event == "preview_fps" {
+            log::debug!("frontend presented_fps={:.2}", duration_ms.max(0.0));
+        } else {
+            log::debug!("frontend event={} duration_ms={:.3}", event, duration_ms.max(0.0));
+        }
+    }
+}
+
+#[tauri::command]
+pub fn frontend_command_timing(command: String, duration_ms: f64) {
+    if duration_ms.is_finite() && matches!(command.as_str(),
+        "connect_camera" | "disconnect_camera" | "get_config_choices" |
+        "get_advanced_config_choices" | "set_config" | "capture_single" |
+        "flash_available" | "popup_flash" | "stop_live_view" | "focus_available" | "set_autofocus" | "run_sequence" |
+        "run_intervalometer" | "stop_running" | "load_config" | "save_config" |
+        "viewer_list_images" | "viewer_get_preview" | "viewer_get_thumbnail") {
+        log::debug!("frontend ipc command={} duration_ms={:.3}", command, duration_ms.max(0.0));
+    }
+}
+
+#[tauri::command]
+pub async fn set_autofocus(state: State<'_, CameraHandle>, active: bool) -> Result<(), String> {
+    state.set_autofocus(active).await
+}
+
+#[tauri::command]
+pub async fn flash_available(state: State<'_, CameraHandle>) -> Result<bool, String> {
+    state.flash_available().await
+}
+
+#[tauri::command]
+pub async fn popup_flash(state: State<'_, CameraHandle>) -> Result<(), String> {
+    state.popup_flash().await
+}

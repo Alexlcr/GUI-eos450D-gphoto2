@@ -11,7 +11,7 @@
 // balayage d'un dossier de gros RAW reste fluide.
 //
 // Le mode « Rendu RAW » développe réellement le fichier (dématriçage, balance
-// des blancs…) via imagepipe/rawloader — plus lent, mais pleine résolution:
+// des blancs…) via LibRaw — plus lent, mais pleine résolution:
 // c'est le mode à utiliser pour juger la mise au point à 100 %.
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -198,7 +198,7 @@ fn exif_thumbnail(path: &Path) -> Result<Vec<u8>, String> {
     Err("Pas de vignette EXIF".to_string())
 }
 
-/// Rendu RAW réel (dématriçage complet), en JPEG encodé base64. Lent
+/// Rendu RAW réel via LibRaw (dématriçage complet), en JPEG encodé base64. Lent
 /// (plusieurs secondes): à appeler hors du thread de l'interface.
 pub fn raw_render_base64(path: &str) -> Result<String, String> {
     let p = Path::new(path);
@@ -206,20 +206,46 @@ pub fn raw_render_base64(path: &str) -> Result<String, String> {
         // Pour un JPEG, le « rendu RAW » n'a pas de sens: servir le fichier.
         return preview_base64(path);
     }
-    let mut pipeline = imagepipe::Pipeline::new_from_file(p)
-        .map_err(|e| format!("Décodage RAW impossible: {e}"))?;
-    let img = pipeline
-        .output_8bit(None)
-        .map_err(|e| format!("Développement RAW impossible: {e}"))?;
-    let mut jpeg: Vec<u8> = Vec::new();
-    let encoder = jpeg_encoder::Encoder::new(&mut jpeg, 90);
-    encoder
-        .encode(
-            &img.data,
-            img.width as u16,
-            img.height as u16,
-            jpeg_encoder::ColorType::Rgb,
-        )
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::raw::{c_char, c_int, c_void};
+
+    #[repr(C)]
+    struct RawImage {
+        data: *const u8,
+        length: usize,
+        width: u32,
+        height: u32,
+        owner: *mut c_void,
+    }
+    extern "C" {
+        fn canon_raw_render(path: *const c_char, out: *mut RawImage,
+            error: *mut c_char, error_len: usize) -> c_int;
+        fn canon_raw_free(image: *mut RawImage);
+    }
+    struct OwnedImage(RawImage);
+    impl Drop for OwnedImage {
+        fn drop(&mut self) { unsafe { canon_raw_free(&mut self.0) } }
+    }
+    let path = CString::new(p.as_os_str().as_bytes()).map_err(|_| "Chemin invalide")?;
+    let mut image = OwnedImage(RawImage {
+        data: std::ptr::null(), length: 0, width: 0, height: 0, owner: std::ptr::null_mut()
+    });
+    let mut error = [0 as c_char; 256];
+    let result = unsafe { canon_raw_render(path.as_ptr(), &mut image.0, error.as_mut_ptr(), error.len()) };
+    if result != 0 {
+        let message = unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
+        return Err(format!("Décodage RAW impossible (LibRaw): {message}"));
+    }
+    let width = u16::try_from(image.0.width).map_err(|_| "Image trop large")?;
+    let height = u16::try_from(image.0.height).map_err(|_| "Image trop haute")?;
+    if image.0.data.is_null() || image.0.length == 0 {
+        return Err("Image RAW vide".into());
+    }
+    let pixels = unsafe { std::slice::from_raw_parts(image.0.data, image.0.length) };
+    let mut jpeg = Vec::new();
+    jpeg_encoder::Encoder::new(&mut jpeg, 90)
+        .encode(pixels, width, height, jpeg_encoder::ColorType::Rgb)
         .map_err(|e| format!("Encodage JPEG impossible: {e}"))?;
     Ok(STANDARD.encode(jpeg))
 }
@@ -332,4 +358,24 @@ fn extract_jpeg_blob(path: &Path, kind: BlobKind) -> Result<Vec<u8>, String> {
         return Err("Aperçu embarqué invalide (pas un JPEG)".to_string());
     }
     Ok(jpeg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_raw_reports_decoder_error() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/nonexistent-test-image.cr2");
+        let result = raw_render_base64(path.to_str().unwrap());
+        assert!(result.unwrap_err().contains("LibRaw"));
+    }
+
+    #[test]
+    fn file_extensions_are_case_insensitive() {
+        assert!(is_raw(Path::new("sample.CR2")));
+        assert!(is_viewable(Path::new("sample.JPEG")));
+        assert!(!is_viewable(Path::new("sample.txt")));
+    }
 }

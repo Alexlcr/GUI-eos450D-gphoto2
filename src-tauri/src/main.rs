@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod camera;
+mod diagnostics;
 mod commands;
 mod config;
 mod viewer;
@@ -9,6 +10,7 @@ mod viewer;
 use camera::CameraHandle;
 
 fn main() {
+    diagnostics::init();
     // Le chargement du pilote libgphoto2 patché (variable CAMLIBS, cf.
     // camlibs/ et packaging/) est assuré par CameraHandle::new, unique
     // point d'initialisation de gphoto2 — y compris pour les exemples.
@@ -22,6 +24,12 @@ fn main() {
             commands::get_advanced_config_choices,
             commands::set_config,
             commands::capture_preview_frame,
+            commands::focus_available,
+            commands::flash_available,
+            commands::popup_flash,
+            commands::set_autofocus,
+            commands::frontend_diagnostic,
+            commands::frontend_command_timing,
             commands::stop_live_view,
             commands::capture_single,
             commands::run_sequence,

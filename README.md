@@ -1,7 +1,7 @@
 # Canon EOS Remote (gphoto2 GUI)
 
-A graphical interface to remote-control a Canon EOS 450D (and probably other
-gphoto2-compatible EOS bodies) from Linux, similar in spirit to Canon's EOS
+A graphical interface to remote-control Canon EOS cameras (originally tested
+on the EOS 450D, with additional testing on the EOS Rebel T7 / EOS 2000D) from Linux, similar in spirit to Canon's EOS
 Utility (Windows), built on top of [gphoto2](http://gphoto.org/) and
 [libgphoto2](https://github.com/gphoto/libgphoto2).
 
@@ -22,7 +22,9 @@ The interface is available in **French, English, German, and Russian**
 - Live view
 - ISO / shutter speed / aperture settings, plus an advanced settings section
   (white balance, exposure compensation, picture style, metering mode, drive
-  mode, color space — whatever the connected body actually exposes)
+  mode, color space, flash settings and white balance adjustments, where
+  exposed by the connected body)
+- Built-in flash popup and interactive autofocus where supported
 - Manual capture with autofocus triggering
 - Custom shot sequences (different settings per shot), with the ability to
   save/reload named sequences
@@ -34,7 +36,7 @@ The interface is available in **French, English, German, and Russian**
 - Image viewer: browse a folder of CR2/JPEG images with a thumbnail
   filmstrip, 100 % zoom, automatic display of each capture, and two display
   modes — instant embedded JPEG preview (default) or real full-resolution
-  RAW rendering to judge focus
+  RAW rendering to judge focus, using LibRaw
 - Persistent configuration (save folders, saved sequences)
 
 ## Tech stack
@@ -52,8 +54,23 @@ The interface is available in **French, English, German, and Russian**
 ### System dependencies (Arch Linux)
 
 ```
-pacman -S rust webkit2gtk-4.1 gtk3 libgphoto2
+pacman -S rust cargo gcc pkgconf webkit2gtk-4.1 gtk3 libgphoto2 libraw
 ```
+
+### Diagnostics
+
+Logs are written to `$XDG_STATE_HOME/canon-remote/logs/`, or
+`~/.local/state/canon-remote/logs/` when XDG_STATE_HOME is unset. Files
+rotate at approximately 5 MiB and old logs are removed after seven days.
+
+To enable detailed camera timings, launch with
+`RUST_LOG=warn,canon_remote=debug canon-remote`. Preview timings include
+capture, data reading and Base64 encoding. Frontend frame counts reflect
+decoded frames presented by the application.
+
+The autofocus button allows an interactive AF request and cancellation.
+A successful request does not confirm that the lens achieved focus.
+Lens AF mode and scene contrast can affect the result.
 
 ### Running in development
 
