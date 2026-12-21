@@ -28,13 +28,17 @@ const BULB_NOT_STARTED: &str = "Le boîtier n'a pas déclenché la pose bulb. Ca
 /// Réglages additionnels affichés dans la section "Avancé". Ils ne sont
 /// exposés que s'ils existent réellement sur le boîtier connecté: certains
 /// dépendent du modèle ou du micrologiciel.
-const ADVANCED_CONFIG_KEYS: [&str; 6] = [
+const ADVANCED_CONFIG_KEYS: [&str; 10] = [
     "whitebalance",
     "exposurecompensation",
     "picturestyle",
     "meteringmode",
     "drivemode",
     "colorspace",
+    "flashmode",
+    "flashcompensation",
+    "whitebalanceadjusta",
+    "whitebalanceadjustb",
 ];
 
 #[derive(Serialize, Clone, Debug)]
@@ -94,6 +98,10 @@ pub struct RunProgress {
 type Reply<T> = oneshot::Sender<Result<T, String>>;
 
 enum CameraRequest {
+    FlashAvailable(Reply<bool>),
+    PopupFlash(Reply<()>),
+    FocusAvailable(Reply<bool>),
+    SetAutofocus { active: bool, reply: Reply<()> },
     Connect(Reply<CameraInfo>),
     Disconnect(Reply<()>),
     GetConfigChoices(Reply<ConfigChoices>),
@@ -131,7 +139,7 @@ enum CameraRequest {
 /// plusieurs threads: toutes les opérations caméra transitent par ce canal et
 /// s'exécutent séquentiellement sur un unique thread OS.
 pub struct CameraHandle {
-    tx: mpsc::Sender<CameraRequest>,
+    tx: mpsc::Sender<(Instant, CameraRequest)>,
     pub stop_flag: Arc<AtomicBool>,
 }
 
@@ -145,7 +153,7 @@ impl CameraHandle {
                 std::env::set_var("CAMLIBS", dir);
             }
         }
-        let (tx, rx) = mpsc::channel::<CameraRequest>();
+        let (tx, rx) = mpsc::channel::<(Instant, CameraRequest)>();
         thread::spawn(move || camera_thread_main(rx));
         CameraHandle {
             tx,
@@ -154,9 +162,34 @@ impl CameraHandle {
     }
 
     fn send(&self, req: CameraRequest) -> Result<(), String> {
+        log::trace!("camera request received {:?}", std::mem::discriminant(&req));
         self.tx
-            .send(req)
+            .send((Instant::now(), req))
             .map_err(|_| "Le thread caméra ne répond plus".to_string())
+    }
+
+    pub async fn flash_available(&self) -> Result<bool, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(CameraRequest::FlashAvailable(tx))?;
+        rx.await.map_err(reply_lost)?
+    }
+
+    pub async fn popup_flash(&self) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(CameraRequest::PopupFlash(tx))?;
+        rx.await.map_err(reply_lost)?
+    }
+
+    pub async fn focus_available(&self) -> Result<bool, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(CameraRequest::FocusAvailable(tx))?;
+        rx.await.map_err(reply_lost)?
+    }
+
+    pub async fn set_autofocus(&self, active: bool) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(CameraRequest::SetAutofocus { active, reply: tx })?;
+        rx.await.map_err(reply_lost)?
     }
 
     pub async fn connect(&self) -> Result<CameraInfo, String> {
@@ -263,10 +296,49 @@ fn reply_lost(_: oneshot::error::RecvError) -> String {
     "Le thread caméra n'a pas répondu".to_string()
 }
 
-fn camera_thread_main(rx: mpsc::Receiver<CameraRequest>) {
+fn camera_thread_main(rx: mpsc::Receiver<(Instant, CameraRequest)>) {
     let mut state = ActorState::new();
-    while let Ok(req) = rx.recv() {
+    while let Ok((queued, req)) = rx.recv() {
+        let started = Instant::now();
+        let operation = match &req {
+            CameraRequest::FlashAvailable(_) | CameraRequest::PopupFlash(_) => "flash",
+            CameraRequest::Connect(_) => "connect",
+            CameraRequest::Disconnect(_) => "disconnect",
+            CameraRequest::CapturePreviewFrame(_) => "preview",
+            CameraRequest::CaptureSingle { bulb_secs: Some(_), .. } => "capture_bulb",
+            CameraRequest::CaptureSingle { .. } => "capture",
+            CameraRequest::RunSequence { .. } => "sequence",
+            CameraRequest::RunIntervalometer { .. } => "intervalometer",
+            CameraRequest::FocusAvailable(_) => "focus_available",
+            CameraRequest::SetAutofocus { .. } => "autofocus",
+            CameraRequest::StopLiveView(_) => "stop_preview",
+            _ => "configuration_or_run",
+        };
+        log::debug!("queue start {operation} wait_ms={}", queued.elapsed().as_millis());
         match req {
+            CameraRequest::FlashAvailable(reply) => {
+                let result = state.camera().map(|camera| camera.config_key::<ToggleWidget>("popupflash").wait().is_ok());
+                let _ = reply.send(result);
+            }
+            CameraRequest::PopupFlash(reply) => {
+                let result = state.camera().and_then(|camera| {
+                    let widget = camera.config_key::<ToggleWidget>("popupflash").wait()
+                        .map_err(|e| format!("Flash intégré indisponible: {e}"))?;
+                    widget.set_toggled(true);
+                    camera.set_config(&widget).wait()
+                        .map_err(|e| format!("Impossible de relever le flash: {e}"))
+                });
+                log::info!("popup flash result ok={}", result.is_ok());
+                let _ = reply.send(result);
+            }
+            CameraRequest::FocusAvailable(reply) => {
+                let result = state.camera().map(|camera| camera.config_key::<ToggleWidget>("autofocusdrive").wait().is_ok());
+                let _ = reply.send(result);
+            }
+            CameraRequest::SetAutofocus { active, reply } => {
+                let result = state.camera().and_then(|camera| state.set_autofocus(camera, active));
+                let _ = reply.send(result);
+            }
             CameraRequest::Connect(reply) => {
                 let _ = reply.send(state.connect());
             }
@@ -322,6 +394,13 @@ fn camera_thread_main(rx: mpsc::Receiver<CameraRequest>) {
                 let _ = reply.send(state.run_intervalometer(&params, &app, &stop));
             }
         }
+        log::debug!("queue done {operation} execution_ms={} total_ms={}", started.elapsed().as_millis(), queued.elapsed().as_millis());
+        // Long-running operations are slow by design; only flag the rest.
+        if queued.elapsed() > Duration::from_secs(2)
+            && !matches!(operation, "preview" | "capture_bulb" | "sequence" | "intervalometer")
+        {
+            log::warn!("slow camera operation {operation} total_ms={}", queued.elapsed().as_millis());
+        }
     }
 }
 
@@ -329,6 +408,7 @@ fn camera_thread_main(rx: mpsc::Receiver<CameraRequest>) {
 struct ActorState {
     context: Context,
     camera: Option<Camera>,
+    preview_active: bool,
 }
 
 impl ActorState {
@@ -336,6 +416,7 @@ impl ActorState {
         ActorState {
             context: Context::new().expect("impossible d'initialiser le contexte gphoto2"),
             camera: None,
+            preview_active: false,
         }
     }
 
@@ -352,6 +433,15 @@ impl ActorState {
     /// logiciel d'un débranchement/rebranchement) le réveille sans
     /// intervention physique, et on retente une fois.
     fn connect(&mut self) -> Result<CameraInfo, String> {
+        let start = Instant::now();
+        log::info!("camera connection start");
+        let result = self.connect_attempts();
+        log::info!("camera connection finished ok={} duration_ms={}", result.is_ok(), start.elapsed().as_millis());
+        if let Err(ref e) = result { log::error!("camera connection failed: {e}"); }
+        result
+    }
+
+    fn connect_attempts(&mut self) -> Result<CameraInfo, String> {
         match self.try_connect() {
             Ok(info) => Ok(info),
             Err(_first_err) => {
@@ -395,15 +485,18 @@ impl ActorState {
             model: descriptor.model.clone(),
             port: descriptor.port.clone(),
         };
+        log::info!("camera identified model={} port={}", info.model, info.port);
         self.camera = Some(camera);
         Ok(info)
     }
 
     fn disconnect(&mut self) -> Result<(), String> {
+        log::info!("camera disconnect");
         if self.camera.is_some() {
             let _ = self.stop_live_view();
         }
         self.camera = None;
+        self.preview_active = false;
         Ok(())
     }
 
@@ -464,45 +557,97 @@ impl ActorState {
         Ok(())
     }
 
-    fn capture_preview_frame(&self) -> Result<String, String> {
+    fn capture_preview_frame(&mut self) -> Result<String, String> {
+        let start = Instant::now();
         let camera = self.camera()?;
-        let file = camera
-            .capture_preview()
-            .wait()
-            .map_err(|e| format!("Live view indisponible: {e}"))?;
-        let data = file
-            .get_data(&self.context)
-            .wait()
+        log::trace!("preview capture start");
+        let file = camera.capture_preview().wait()
+            .map_err(|e| { log::error!("preview capture failed: {e}"); format!("Live view indisponible: {e}") })?;
+        let capture = start.elapsed();
+        let read = Instant::now();
+        let data = file.get_data(&self.context).wait()
             .map_err(|e| format!("Lecture de la frame impossible: {e}"))?;
-        Ok(STANDARD.encode(data))
+        let read_time = read.elapsed();
+        let encode = Instant::now();
+        let encoded = STANDARD.encode(&data);
+        log::debug!("preview capture_ms={:.3} read_ms={:.3} encode_ms={:.3} bytes={} total_ms={:.3}",
+            capture.as_secs_f64()*1000., read_time.as_secs_f64()*1000.,
+            encode.elapsed().as_secs_f64()*1000., data.len(), start.elapsed().as_secs_f64()*1000.);
+        self.preview_active = true;
+        Ok(encoded)
     }
 
     /// Éteint explicitement le mode "Canon EOS Viewfinder" (live view) côté
     /// boîtier. Sans cela, la caméra reste bloquée en mode aperçu (écran noir,
     /// réglages qui ne réaffichent plus) quand on arrête simplement de lire
     /// des frames côté logiciel, jusqu'à une déconnexion/reconnexion.
-    fn stop_live_view(&self) -> Result<(), String> {
+    fn stop_live_view(&mut self) -> Result<(), String> {
+        if !self.preview_active { return Ok(()); }
         let camera = self.camera()?;
-        if let Ok(widget) = camera.config_key::<ToggleWidget>("viewfinder").wait() {
+        // Some EOS 2000D sessions report busy while changing the viewfinder.
+        // Retry only the viewfinder setting, never the shutter release.
+        for attempt in 0..3 {
+            let widget = match camera.config_key::<ToggleWidget>("viewfinder").wait() {
+                Ok(widget) => widget,
+                // No viewfinder widget on this body: nothing to stop,
+                // matching the previous silent behaviour.
+                Err(_) => {
+                    self.preview_active = false;
+                    return Ok(());
+                }
+            };
             widget.set_toggled(false);
-            let _ = camera.set_config(&widget).wait();
+            let result = camera.set_config(&widget).wait();
+            match result {
+                Ok(()) => {
+                    self.preview_active = false;
+                    return Ok(());
+                }
+                Err(e) => {
+                    let message = e.to_string();
+                    let busy = message.contains("I/O in progress") || message.contains("Device Busy");
+                    if !busy || attempt == 2 {
+                        log::warn!("stop viewfinder failed attempt={} error={e}", attempt + 1);
+                        return Err(format!("Arrêt Live View impossible: {e}"));
+                    }
+                    log::warn!("viewfinder busy, retry attempt={}", attempt + 1);
+                    thread::sleep(Duration::from_millis(200 * (attempt + 1)));
+                }
+            }
         }
-        Ok(())
+        unreachable!()
     }
 
     /// Déclenche une mise au point automatique avant la capture. Certains
     /// boîtiers Canon EOS (dont le 450D) ne le font pas automatiquement lors
     /// d'un déclenchement piloté par USB. Si le réglage n'existe pas sur le
     /// modèle connecté, on l'ignore silencieusement.
-    fn drive_autofocus(&self, camera: &Camera) {
-        if let Ok(widget) = camera.config_key::<ToggleWidget>("autofocusdrive").wait() {
-            widget.set_toggled(true);
-            if camera.set_config(&widget).wait().is_ok() {
-                // Laisse le temps au moteur AF de faire la mise au point
-                // avant de déclencher l'obturateur.
-                thread::sleep(Duration::from_millis(600));
-            }
-        }
+    fn set_autofocus(&self, camera: &Camera, active: bool) -> Result<(), String> {
+        let widget = camera.config_key::<ToggleWidget>("autofocusdrive").wait()
+            .map_err(|e| format!("Autofocus indisponible: {e}"))?;
+        widget.set_toggled(active);
+        camera.set_config(&widget).wait()
+            .map_err(|e| format!("Commande autofocus refusée: {e}"))?;
+        log::info!("autofocus command active={active}");
+        Ok(())
+    }
+
+    fn autofocus(&self, camera: &Camera) -> Result<(), String> {
+        let start = Instant::now();
+        log::info!("autofocus requested");
+        let widget = camera.config_key::<ToggleWidget>("autofocusdrive").wait()
+            .map_err(|e| format!("Autofocus indisponible: {e}"))?;
+        widget.set_toggled(true);
+        camera.set_config(&widget).wait()
+            .map_err(|e| format!("Autofocus refusé: {e}"))?;
+        // Capture and sequence operations use a bounded hold. Interactive
+        // focus uses separate start and stop requests.
+        thread::sleep(Duration::from_millis(1500));
+        widget.set_toggled(false);
+        camera.set_config(&widget).wait()
+            .map_err(|e| format!("Libération autofocus impossible: {e}"))?;
+        log::info!("autofocus released duration_ms={}", start.elapsed().as_millis());
+        Ok(())
     }
 
     /// Télécharge un fichier repéré sur l'appareil (`camera_path`) vers
@@ -521,11 +666,26 @@ impl ActorState {
             .and_then(|e| e.to_str())
             .unwrap_or("jpg");
         let local_path = Path::new(save_dir).join(format!("{file_stem}.{ext}"));
+        let start = Instant::now();
+        log::info!("download start");
         camera
             .fs()
             .download_to(folder.as_ref(), name.as_ref(), &local_path)
             .wait()
             .map_err(|e| format!("Téléchargement impossible: {e}"))?;
+        let size = std::fs::metadata(&local_path).map_err(|e| format!("Fichier inaccessible: {e}"))?.len();
+        if size == 0 { return Err("Fichier téléchargé vide".into()); }
+        if matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg") {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut file = std::fs::File::open(&local_path).map_err(|e| format!("Lecture du fichier impossible: {e}"))?;
+            let mut marker = [0u8; 2];
+            file.read_exact(&mut marker).map_err(|e| format!("JPEG incomplet: {e}"))?;
+            if marker != [0xff, 0xd8] { return Err("En-tête JPEG invalide".into()); }
+            file.seek(SeekFrom::End(-2)).map_err(|e| format!("JPEG incomplet: {e}"))?;
+            file.read_exact(&mut marker).map_err(|e| format!("JPEG incomplet: {e}"))?;
+            if marker != [0xff, 0xd9] { return Err("Fin JPEG manquante".into()); }
+        }
+        log::info!("download saved bytes={size} duration_ms={}", start.elapsed().as_millis());
         Ok(local_path.to_string_lossy().to_string())
     }
 
@@ -544,11 +704,17 @@ impl ActorState {
             return self.capture_bulb_and_download(save_dir, file_stem, secs, stop);
         }
         let camera = self.camera()?;
-        self.drive_autofocus(camera);
+        // Preserve best-effort autofocus for existing capture behavior, with diagnostics.
+        if let Err(e) = self.autofocus(camera) {
+            log::warn!("pre-capture autofocus unavailable: {e}");
+        }
+        let capture_start = Instant::now();
+        log::info!("capture_image start");
         let camera_path = camera
             .capture_image()
             .wait()
             .map_err(|e| format!("Échec du déclenchement: {e}. Vérifiez qu'une carte mémoire est insérée et que la mise au point est possible (éclairage, capuchon retiré)."))?;
+        log::info!("capture_image received duration_ms={}", capture_start.elapsed().as_millis());
         self.download_camera_path(camera, &camera_path, save_dir, file_stem)
     }
 
@@ -825,8 +991,15 @@ impl ActorState {
         stop: &Arc<AtomicBool>,
     ) -> Result<String, String> {
         std::fs::create_dir_all(save_dir).map_err(|e| format!("Dossier invalide: {e}"))?;
+        if let Err(e) = self.stop_live_view() {
+            // Let capture_image perform its own transition if the driver cannot
+            // disable the viewfinder. The shutter is submitted only once.
+            log::warn!("capture continuing after viewfinder stop failure: {e}");
+        }
         let stem = format!("capture_{}", timestamp());
-        self.capture_and_download(save_dir, &stem, bulb_secs, stop)
+        let result = self.capture_and_download(save_dir, &stem, bulb_secs, stop);
+        if let Err(ref e) = result { log::error!("capture failed: {e}"); }
+        result
     }
 
     fn apply_shot_config(&self, shot: &ShotConfigLike) -> Result<(), String> {

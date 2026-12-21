@@ -37,7 +37,8 @@
       <div class="liveview-layout">
         <div class="liveview-main">
           <div class="liveview-area">
-            <img id="liveview-img" alt="Live view" />
+            <img id="liveview-img" class="liveview-frame" alt="Live view" />
+            <img id="liveview-img-next" class="liveview-frame" alt="" aria-hidden="true" />
             <div id="liveview-placeholder" class="liveview-placeholder" data-i18n="liveview_placeholder">
               Connectez l'appareil puis cliquez sur « Démarrer » pour afficher l'aperçu en direct.
             </div>
@@ -46,6 +47,8 @@
             <button id="btn-liveview-start" class="btn btn-primary" disabled data-i18n="btn_start">Démarrer</button>
             <button id="btn-liveview-stop" class="btn" disabled data-i18n="btn_stop">Arrêter</button>
             <button id="btn-liveview-shoot" class="btn btn-accent" disabled data-i18n="btn_shoot">Déclencher</button>
+            <button id="btn-liveview-af" class="btn" disabled>AF</button>
+            <span id="focus-status" class="hint" role="status"></span>
             <span id="liveview-status" class="hint"></span>
           </div>
         </div>
@@ -72,6 +75,7 @@
 
           <details class="card">
             <summary data-i18n="advanced_title">Réglages avancés</summary>
+            <button id="btn-popup-flash" class="btn hidden" data-i18n="btn_popup_flash" disabled>Relever le flash</button>
             <div id="advanced-settings-body" class="form-grid form-grid-1col advanced-settings-body">
               <p class="hint" data-i18n="advanced_connect_hint">Connectez l'appareil pour afficher les réglages avancés disponibles.</p>
             </div>
